@@ -45,39 +45,41 @@ Solid components represent the active build target (**Tier 1 & Tier 2**). Dashed
 flowchart TB
   CA["Registry CA<br/>Offline X.509 Root + ca.crl"]
 
-  subgraph Core["Active Protocol & Reference Build"]
+  subgraph Core ["Active Protocol and Reference Build"]
     S["Sheriff CLI<br/>Badges · Badge CRL · Audits"]
-    D["Deputy CLI<br/>Unseals · Signs PoP & Docs"]
+    D["Deputy CLI<br/>Unseals · Signs PoP and Docs"]
     ST["Station<br/>@deputy/station-sdk + Demo App<br/>60s RAM Map · node:sqlite WAL"]
   end
 
-  subgraph PlannedClients["Planned Clients (Deputy Role)"]
+  subgraph PlannedClients ["Planned Clients - Deputy Role"]
     EXT["Browser Extension"]
     SIDE["AI Agent Sidecar"]
   end
 
-  subgraph PlannedStations["Planned Alternate Stations (Station Role)"]
-    GW["OAuth API Gateway<br/>(wraps upstream APIs)"]
-    MCP["MCP Proxy<br/>(gates tool calls)"]
+  subgraph PlannedStations ["Planned Alternate Stations - Station Role"]
+    GW["OAuth API Gateway<br/>wraps upstream APIs"]
+    MCP["MCP Proxy<br/>gates tool calls"]
   end
 
-  CA -->|"1 sign cert"| S
-  CA -->|"sign + enc certs"| D
-  CA -->|"sign cert + root pin<br/>ca.crl (static file)"| ST
+  CA -- "1 sign cert" --> S
+  CA -- "sign + enc certs" --> D
+  CA -- "sign cert + root pin + static ca.crl" --> ST
 
-  S -->|"Sealed Badge (.seal, OOB)"| D
-  D -->|"Badge + PoP + Enc(K_req)"| ST
-  ST -->|"Challenge + S_eph_pub<br/>200 Enc(K_res) / 401/403"| D
-  S -->|"sheriff-badges.crl.jws (static file)"| ST
-  ST -->|"Receipts (auth pull)"| S
+  S -- "Sealed Badge (.seal, OOB)" --> D
+  D -- "Badge + PoP + Enc(K_req)" --> ST
+  ST -- "Challenge + S_eph_pub, 200 Enc(K_res), 401/403" --> D
+  S -- "static sheriff-badges.crl.jws" --> ST
+  ST -- "Receipts (auth pull)" --> S
 
-  EXT -.->|"same PoP protocol"| ST
-  SIDE -.->|"same PoP protocol"| ST
-  D -.->|"same PoP protocol"| GW
-  D -.->|"same PoP protocol"| MCP
+  EXT -. "same PoP protocol" .-> ST
+  SIDE -. "same PoP protocol" .-> ST
+  D -. "same PoP protocol" .-> GW
+  D -. "same PoP protocol" .-> MCP
 
-  classDef planned stroke-dasharray: 6 4
-  class EXT,SIDE,GW,MCP planned
+  style EXT stroke-dasharray:6 4
+  style SIDE stroke-dasharray:6 4
+  style GW stroke-dasharray:6 4
+  style MCP stroke-dasharray:6 4
 ```
 
 ### Trust Model & Boundaries
