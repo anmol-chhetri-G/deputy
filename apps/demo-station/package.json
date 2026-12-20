@@ -1,0 +1,14 @@
+{
+  "name": "@deputy/demo-station",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deputy/core": "workspace:*",
+    "@deputy/station-sdk": "workspace:*",
+    "express": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0"
+  }
+}

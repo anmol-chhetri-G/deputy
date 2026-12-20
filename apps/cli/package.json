@@ -1,0 +1,13 @@
+{
+  "name": "@deputy/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "deputy": "./src/index.ts"
+  },
+  "dependencies": {
+    "@deputy/core": "workspace:*",
+    "commander": "^13.0.0"
+  }
+}

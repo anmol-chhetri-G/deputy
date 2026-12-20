@@ -1,0 +1,10 @@
+node_modules/
+*.db
+*.db-shm
+*.db-wal
+*.key.json
+*.seal
+pki/
+coverage/
+.env
+.DS_Store
