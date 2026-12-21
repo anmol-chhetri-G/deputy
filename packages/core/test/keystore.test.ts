@@ -215,12 +215,18 @@ describe("encrypted .key.json keystore", () => {
       password: "pw",
     });
 
-    // Iteration downgrade and CPU DoS rejected before PBKDF2 spins
-    for (const badIter of [1, PBKDF2_ITERATIONS - 1, MAX_PBKDF2_ITERATIONS + 1]) {
+    // Iteration downgrade, non-integer/NaN, and CPU DoS rejected before PBKDF2 spins
+    for (const badIter of [
+      1,
+      PBKDF2_ITERATIONS - 1,
+      MAX_PBKDF2_ITERATIONS + 1,
+      PBKDF2_ITERATIONS + 0.5,
+      Number.NaN,
+    ]) {
       await assert.rejects(
         decryptKeystore({ ...ks, kdf: { ...ks.kdf, iterations: badIter } }, "pw"),
         (err) => {
-          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_KEYSTORE_FORMAT);
           return true;
         },
       );

@@ -31,6 +31,7 @@ import {
   DEPUTY_PROTOCOL_VERSION,
   DeputyError,
   KEY_PURPOSES,
+  MAX_PBKDF2_ITERATIONS,
   MIN_SALT_BYTES,
   PBKDF2_ITERATIONS,
   PBKDF2_SALT_BYTES,
@@ -201,6 +202,23 @@ export async function encryptKeystore(
       `Keypair algorithm must match purpose '${purpose}' (${expectedAlg})`,
     );
   }
+  if (
+    (params.keyPair.privateKey.algorithm as EcKeyAlgorithm).namedCurve !==
+      "P-256" ||
+    (params.keyPair.publicKey.algorithm as EcKeyAlgorithm).namedCurve !==
+      "P-256"
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_KEY,
+      "Keypair curve must be P-256",
+    );
+  }
+  if (!params.keyPair.privateKey.extractable) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.KEY_NOT_EXTRACTABLE,
+      "Cannot export non-extractable private key",
+    );
+  }
 
   const iterations = params.iterations ?? PBKDF2_ITERATIONS;
   const saltBytes = randomBytes(PBKDF2_SALT_BYTES);
@@ -291,8 +309,15 @@ export async function decryptKeystore(
   if (kdf.alg !== "PBKDF2" || kdf.hash !== "SHA-256") {
     failFormat("Keystore KDF must be PBKDF2 with SHA-256");
   }
-  if (typeof kdf.iterations !== "number") {
-    failFormat("Keystore kdf.iterations must be a number");
+  if (
+    typeof kdf.iterations !== "number" ||
+    !Number.isSafeInteger(kdf.iterations) ||
+    kdf.iterations < PBKDF2_ITERATIONS ||
+    kdf.iterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    failFormat(
+      `Keystore kdf.iterations must be an integer between ${PBKDF2_ITERATIONS} and ${MAX_PBKDF2_ITERATIONS}`,
+    );
   }
   const saltBytes = decodeKeystoreBytes(kdf.salt, "kdf.salt");
   if (saltBytes.byteLength < MIN_SALT_BYTES) {
