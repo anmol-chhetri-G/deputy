@@ -147,6 +147,63 @@ function assertEcKey(
   }
 }
 
+function assertAnyEcP256Key(
+  key: CryptoKey,
+  expectedType: "public" | "private",
+): void {
+  if (key.type !== expectedType) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_KEY,
+      `Expected ${expectedType} EC key, got ${key.type}`,
+    );
+  }
+  if (key.algorithm.name !== "ECDSA" && key.algorithm.name !== "ECDH") {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_KEY,
+      `Expected ECDSA or ECDH key, got ${key.algorithm.name}`,
+    );
+  }
+  const namedCurve = (key.algorithm as EcKeyAlgorithm).namedCurve;
+  if (namedCurve !== "P-256") {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_KEY,
+      `Expected P-256 curve, got ${namedCurve}`,
+    );
+  }
+}
+
+async function importEcBinaryKey(
+  format: "spki" | "pkcs8",
+  bytes: Uint8Array,
+  algorithm: "ECDSA" | "ECDH",
+  expectedType: "public" | "private",
+  extractable: boolean,
+  usages: readonly KeyUsage[],
+  requiredUsage?: KeyUsage,
+): Promise<CryptoKey> {
+  const formatLabel = format === "pkcs8" ? "PKCS#8" : "SPKI";
+  try {
+    const key = await getSubtle().importKey(
+      format,
+      toArrayBuffer(bytes),
+      { name: algorithm, namedCurve: "P-256" },
+      extractable,
+      [...usages],
+    );
+    assertEcKey(key, algorithm, expectedType, requiredUsage);
+    return key;
+  } catch (cause) {
+    if (cause instanceof DeputyError) {
+      throw cause;
+    }
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_KEY,
+      `Invalid ${algorithm} P-256 ${formatLabel} ${expectedType} key`,
+      { cause },
+    );
+  }
+}
+
 function assertAesGcm256Key(
   key: CryptoKey,
   requiredUsage: SymmetricCipherUsage,
@@ -595,74 +652,20 @@ export async function generateSigningKeyPair(
  * Exports an ECDSA or ECDH P-256 public key as a minimal 4-field RFC 7517 JWK.
  */
 export async function exportPublicKeyJwk(key: CryptoKey): Promise<EcPublicJwk> {
-  if (key.type !== "public") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected public EC key, got ${key.type}`,
-    );
-  }
-  if (key.algorithm.name !== "ECDSA" && key.algorithm.name !== "ECDH") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected ECDSA or ECDH key, got ${key.algorithm.name}`,
-    );
-  }
-  const namedCurve = (key.algorithm as EcKeyAlgorithm).namedCurve;
-  if (namedCurve !== "P-256") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected P-256 curve, got ${namedCurve}`,
-    );
-  }
+  assertAnyEcP256Key(key, "public");
   const exported = await getSubtle().exportKey("jwk", key);
   const { kty, crv, x, y } = exported;
   return assertValidEcPublicJwk({ kty, crv, x, y });
 }
 
 export async function exportPublicKeySpki(key: CryptoKey): Promise<Bytes> {
-  if (key.type !== "public") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected public EC key, got ${key.type}`,
-    );
-  }
-  if (key.algorithm.name !== "ECDSA" && key.algorithm.name !== "ECDH") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected ECDSA or ECDH key, got ${key.algorithm.name}`,
-    );
-  }
-  const namedCurve = (key.algorithm as EcKeyAlgorithm).namedCurve;
-  if (namedCurve !== "P-256") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected P-256 curve, got ${namedCurve}`,
-    );
-  }
+  assertAnyEcP256Key(key, "public");
   const spki = await getSubtle().exportKey("spki", key);
   return new Uint8Array(spki);
 }
 
 export async function exportPrivateKeyPkcs8(key: CryptoKey): Promise<Bytes> {
-  if (key.type !== "private") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected private EC key, got ${key.type}`,
-    );
-  }
-  if (key.algorithm.name !== "ECDSA" && key.algorithm.name !== "ECDH") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected ECDSA or ECDH key, got ${key.algorithm.name}`,
-    );
-  }
-  const namedCurve = (key.algorithm as EcKeyAlgorithm).namedCurve;
-  if (namedCurve !== "P-256") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      `Expected P-256 curve, got ${namedCurve}`,
-    );
-  }
+  assertAnyEcP256Key(key, "private");
   if (!key.extractable) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.KEY_NOT_EXTRACTABLE,
@@ -716,52 +719,22 @@ export async function importSigningPublicKeyJwk(
 export async function importSigningPublicKeySpki(
   spki: Uint8Array,
 ): Promise<CryptoKey> {
-  try {
-    const key = await getSubtle().importKey(
-      "spki",
-      toArrayBuffer(spki),
-      { name: "ECDSA", namedCurve: "P-256" },
-      true,
-      ["verify"],
-    );
-    assertEcKey(key, "ECDSA", "public", "verify");
-    return key;
-  } catch (cause) {
-    if (cause instanceof DeputyError) {
-      throw cause;
-    }
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      "Invalid ECDSA P-256 SPKI public key",
-      { cause },
-    );
-  }
+  return importEcBinaryKey("spki", spki, "ECDSA", "public", true, ["verify"], "verify");
 }
 
 export async function importSigningPrivateKeyPkcs8(
   pkcs8: Uint8Array,
   options?: KeyImportOptions,
 ): Promise<CryptoKey> {
-  try {
-    const key = await getSubtle().importKey(
-      "pkcs8",
-      toArrayBuffer(pkcs8),
-      { name: "ECDSA", namedCurve: "P-256" },
-      options?.extractable ?? false,
-      ["sign"],
-    );
-    assertEcKey(key, "ECDSA", "private", "sign");
-    return key;
-  } catch (cause) {
-    if (cause instanceof DeputyError) {
-      throw cause;
-    }
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      "Invalid ECDSA P-256 PKCS#8 private key",
-      { cause },
-    );
-  }
+  return importEcBinaryKey(
+    "pkcs8",
+    pkcs8,
+    "ECDSA",
+    "private",
+    options?.extractable ?? false,
+    ["sign"],
+    "sign",
+  );
 }
 
 /**
@@ -854,52 +827,22 @@ export async function importAgreementPublicKeyJwk(
 export async function importAgreementPublicKeySpki(
   spki: Uint8Array,
 ): Promise<CryptoKey> {
-  try {
-    const key = await getSubtle().importKey(
-      "spki",
-      toArrayBuffer(spki),
-      { name: "ECDH", namedCurve: "P-256" },
-      true,
-      [],
-    );
-    assertEcKey(key, "ECDH", "public");
-    return key;
-  } catch (cause) {
-    if (cause instanceof DeputyError) {
-      throw cause;
-    }
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      "Invalid ECDH P-256 SPKI public key",
-      { cause },
-    );
-  }
+  return importEcBinaryKey("spki", spki, "ECDH", "public", true, []);
 }
 
 export async function importAgreementPrivateKeyPkcs8(
   pkcs8: Uint8Array,
   options?: KeyImportOptions,
 ): Promise<CryptoKey> {
-  try {
-    const key = await getSubtle().importKey(
-      "pkcs8",
-      toArrayBuffer(pkcs8),
-      { name: "ECDH", namedCurve: "P-256" },
-      options?.extractable ?? false,
-      ["deriveBits"],
-    );
-    assertEcKey(key, "ECDH", "private", "deriveBits");
-    return key;
-  } catch (cause) {
-    if (cause instanceof DeputyError) {
-      throw cause;
-    }
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_KEY,
-      "Invalid ECDH P-256 PKCS#8 private key",
-      { cause },
-    );
-  }
+  return importEcBinaryKey(
+    "pkcs8",
+    pkcs8,
+    "ECDH",
+    "private",
+    options?.extractable ?? false,
+    ["deriveBits"],
+    "deriveBits",
+  );
 }
 
 /**

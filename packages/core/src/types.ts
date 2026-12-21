@@ -66,6 +66,10 @@ export const HKDF_MAX_BYTES = 255 * SHA256_BYTES;
 export const NONCE_BYTES = 32;
 export const MIN_NONCE_BYTES = 16;
 
+export const DEFAULT_MAX_JWS_LENGTH = 262_144;
+export const DEFAULT_MAX_X5C_LENGTH = 8;
+export const MAX_JWS_JSON_DEPTH = 32;
+
 /**
  * Error codes emitted by `@deputy/core` cryptographic and codec primitives.
  * Extended incrementally as higher-level modules (`jws.ts`, `keystore.ts`, `pki.ts`) land.
@@ -80,6 +84,11 @@ export const DEPUTY_ERROR_CODES = {
   DERIVE_FAILED: "DERIVE_FAILED",
   ENCRYPT_FAILED: "ENCRYPT_FAILED",
   DECRYPT_FAILED: "DECRYPT_FAILED",
+  INVALID_JWS_FORMAT: "INVALID_JWS_FORMAT",
+  INVALID_JWS_HEADER: "INVALID_JWS_HEADER",
+  UNSUPPORTED_JWS_ALG: "UNSUPPORTED_JWS_ALG",
+  INVALID_JWS_TYP: "INVALID_JWS_TYP",
+  KID_MISMATCH: "KID_MISMATCH",
 } as const;
 export type DeputyErrorCode =
   (typeof DEPUTY_ERROR_CODES)[keyof typeof DEPUTY_ERROR_CODES];
