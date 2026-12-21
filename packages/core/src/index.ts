@@ -2,4 +2,11 @@ import "reflect-metadata";
 
 export * from "./types.ts";
 export * from "./crypto.ts";
-export * from "./jws.ts";
+export { peekJwsHeader, signJws, verifyJws } from "./jws.ts";
+export type {
+  PeekJwsHeaderOptions,
+  SignJwsOptions,
+  VerifiedJws,
+  VerifyJwsOptions,
+} from "./jws.ts";
+export * from "./keystore.ts";

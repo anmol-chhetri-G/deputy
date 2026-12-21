@@ -212,7 +212,8 @@ function failJson(message: string): never {
   throw new DeputyError(DEPUTY_ERROR_CODES.INVALID_JWS_FORMAT, message);
 }
 
-function parseJsonObjectStrict(
+/** @internal Reused by `keystore.ts`; intentionally not re-exported from `@deputy/core`. */
+export function parseJsonObjectStrict(
   raw: string,
   maxDepth: number = MAX_JWS_JSON_DEPTH,
 ): Record<string, unknown> {
