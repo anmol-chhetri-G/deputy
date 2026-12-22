@@ -70,6 +70,13 @@ export const DEFAULT_MAX_JWS_LENGTH = 262_144;
 export const DEFAULT_MAX_X5C_LENGTH = 8;
 export const MAX_JWS_JSON_DEPTH = 32;
 
+export const OID_CRL_NUMBER = "2.5.29.20";
+export const DEFAULT_ROOT_CA_VALID_DAYS = 3650;
+export const DEFAULT_LEAF_CERT_VALID_DAYS = 365;
+export const DEFAULT_CA_CRL_VALID_DAYS = 7;
+export const MAX_CERT_INPUT_BYTES = 131_072;
+export const MAX_CRL_INPUT_BYTES = 1_048_576;
+
 /**
  * Error codes emitted by `@deputy/core` cryptographic and codec primitives.
  * Extended incrementally as higher-level modules (`jws.ts`, `keystore.ts`, `pki.ts`) land.
@@ -90,6 +97,15 @@ export const DEPUTY_ERROR_CODES = {
   INVALID_JWS_TYP: "INVALID_JWS_TYP",
   KID_MISMATCH: "KID_MISMATCH",
   INVALID_KEYSTORE_FORMAT: "INVALID_KEYSTORE_FORMAT",
+  INVALID_CERT: "INVALID_CERT",
+  UNTRUSTED_ROOT: "UNTRUSTED_ROOT",
+  CERT_EXPIRED: "CERT_EXPIRED",
+  CERT_NOT_YET_VALID: "CERT_NOT_YET_VALID",
+  CERT_REVOKED: "CERT_REVOKED",
+  INVALID_ROLE_PROFILE: "INVALID_ROLE_PROFILE",
+  INVALID_CRL: "INVALID_CRL",
+  CRL_EXPIRED: "CRL_EXPIRED",
+  CRL_ROLLBACK: "CRL_ROLLBACK",
 } as const;
 export type DeputyErrorCode =
   (typeof DEPUTY_ERROR_CODES)[keyof typeof DEPUTY_ERROR_CODES];

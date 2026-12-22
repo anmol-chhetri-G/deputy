@@ -10,3 +10,4 @@ export type {
   VerifyJwsOptions,
 } from "./jws.ts";
 export * from "./keystore.ts";
+export * from "./pki.ts";

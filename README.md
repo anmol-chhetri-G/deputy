@@ -159,10 +159,10 @@ The repository is structured as a `pnpm` monorepo running TypeScript directly vi
 
 ### Tier 1: Core Protocol Library (`packages/core`)
 - [x] Monorepo scaffold, strict `tsconfig.json` (`erasableSyntaxOnly`), smoke tests, and GitHub Actions CI
-- [ ] Core types and native WebCrypto primitives (`crypto.ts`, `types.ts`)
-- [ ] Strict JWS ES256 signer/verifier with `typ` domain separation (`jws.ts`)
-- [ ] Encrypted `.key.json` keystore (`keystore.ts`)
-- [ ] Offline Registry CA, role-minimal X.509 certificates, `ca.crl`, and key rotation (`pki.ts`)
+- [x] Core types and native WebCrypto primitives (`crypto.ts`, `types.ts`)
+- [x] Strict JWS ES256 signer/verifier with `typ` domain separation (`jws.ts`)
+- [x] Encrypted `.key.json` keystore (`keystore.ts`)
+- [x] Offline Registry CA, role-minimal X.509 certificates, `ca.crl`, and key rotation (`pki.ts`)
 - [ ] Badges, hybrid `.seal` / file encryption, 2-round PoP sessions, Badge CRL, Use Log, and detached document signing
 - [ ] Dedicated security test suite covering artifact tampering, impersonation, revocation, replay, MITM, and quota-burn DoS
 

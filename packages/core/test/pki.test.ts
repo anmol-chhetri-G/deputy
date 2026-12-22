@@ -1,0 +1,849 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import "reflect-metadata";
+import {
+  AuthorityKeyIdentifierExtension,
+  BasicConstraintsExtension,
+  Extension,
+  KeyUsageFlags,
+  KeyUsagesExtension,
+  SubjectKeyIdentifierExtension,
+  X509CertificateGenerator,
+  X509CrlGenerator,
+} from "@peculiar/x509";
+import {
+  CLOCK_SKEW_SECONDS,
+  DEPUTY_ERROR_CODES,
+  DeputyError,
+  JWS_TYPES,
+  OID_CRL_NUMBER,
+  X509CrlReason,
+  computeJwkThumbprint,
+  createRootCa,
+  deriveSealKey,
+  generateAgreementKeyPair,
+  generateSigningKeyPair,
+  getRootFingerprint,
+  issueCaCrl,
+  issueIdentityCert,
+  parseCertificate,
+  randomBytes,
+  rotateIdentityKey,
+  signJws,
+  utf8Encode,
+  verifyCaCrl,
+  verifyCertificate,
+  verifyJws,
+  aesGcmEncrypt,
+  aesGcmDecrypt,
+} from "../src/index.ts";
+import type { DeputyErrorCode } from "../src/index.ts";
+
+function assertDeputyError(err: unknown, expectedCode: DeputyErrorCode): void {
+  assert.ok(err instanceof DeputyError, `expected DeputyError, got ${String(err)}`);
+  assert.equal(err.code, expectedCode);
+}
+
+const BASE_NOW = new Date("2026-12-01T00:00:00Z");
+
+describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation", () => {
+  it("creates root CA, issues role-minimal certs, and plugs directly into JWS and ECDH sealing", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const sheriffKeys = await generateSigningKeyPair();
+    const deputySignKeys = await generateSigningKeyPair();
+    const deputyEncKeys = await generateAgreementKeyPair();
+    const stationKeys = await generateSigningKeyPair();
+
+    const ca = await createRootCa({
+      commonName: "Deputy Registry Root CA",
+      keyPair: caKeys,
+      now: BASE_NOW,
+    });
+    assert.match(ca.fingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(await getRootFingerprint(ca.pem), ca.fingerprint);
+
+    const sheriff = await issueIdentityCert({
+      caCert: ca.pem,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: sheriffKeys.publicKey,
+      commonName: "alice@acme",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const deputySign = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: deputySignKeys.publicKey,
+      commonName: "contractor-bob",
+      role: "deputy",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const deputyEnc = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: deputyEncKeys.publicKey,
+      commonName: "contractor-bob",
+      role: "deputy",
+      purpose: "enc",
+      now: BASE_NOW,
+    });
+    const station = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: stationKeys.publicKey,
+      commonName: "payroll.station.local",
+      role: "station",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+
+    const crl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      now: BASE_NOW,
+    });
+
+    // Verify Sheriff cert + JWS ES256 integration (default verifyKidMatchesKey: true)
+    const verifiedSheriff = await verifyCertificate({
+      cert: sheriff.pem,
+      rootCert: ca.pem,
+      expectedRootFingerprint: ca.fingerprint,
+      crl: crl.pem,
+      expectedRole: "sheriff",
+      expectedPurpose: "sign",
+      now: BASE_NOW,
+    });
+    assert.equal(verifiedSheriff.kid, sheriff.kid);
+    const jws = await signJws({ ok: true }, sheriffKeys.privateKey, {
+      typ: JWS_TYPES.BADGE,
+      kid: verifiedSheriff.kid,
+    });
+    const verifiedJws = await verifyJws(jws, verifiedSheriff.publicKey, {
+      expectedTyp: JWS_TYPES.BADGE,
+      expectedKid: verifiedSheriff.kid,
+    });
+    assert.deepEqual(verifiedJws.payload, { ok: true });
+
+    // Verify Deputy enc cert + ECDH sealing integration
+    const verifiedEnc = await verifyCertificate({
+      cert: deputyEnc.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      expectedRole: "deputy",
+      expectedPurpose: "enc",
+      now: BASE_NOW,
+    });
+    const eph = await generateAgreementKeyPair();
+    const salt = randomBytes(32);
+    const encKey = await deriveSealKey(eph.privateKey, verifiedEnc.publicKey, salt, "encrypt");
+    const decKey = await deriveSealKey(deputyEncKeys.privateKey, eph.publicKey, salt, "decrypt");
+    const aad = utf8Encode("cert-seal");
+    const ct = await aesGcmEncrypt(encKey, utf8Encode("sealed"), aad);
+    assert.deepEqual(await aesGcmDecrypt(decKey, ct, aad), utf8Encode("sealed"));
+
+    // Verify Deputy sign and Station certs
+    const verifiedDepSign = await verifyCertificate({
+      cert: deputySign.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      expectedRole: "deputy",
+      expectedPurpose: "sign",
+      now: BASE_NOW,
+    });
+    assert.equal(verifiedDepSign.kid, await computeJwkThumbprint(deputySignKeys.publicKey));
+    const verifiedStation = await verifyCertificate({
+      cert: station.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      expectedRole: "station",
+      expectedPurpose: "sign",
+      now: BASE_NOW,
+    });
+    assert.equal(verifiedStation.commonName, "payroll.station.local");
+  });
+
+  it("enforces role-minimal issuance constraints, DN-injection safety, and CA expiry cap", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const encKeys = await generateAgreementKeyPair();
+    const signKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({
+      commonName: "Root CA",
+      keyPair: caKeys,
+      validDays: 30,
+      now: BASE_NOW,
+    });
+
+    // Only deputy may receive enc cert; ca cannot be issued as leaf
+    for (const badRole of ["sheriff", "station", "ca"] as const) {
+      await assert.rejects(
+        issueIdentityCert({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          subjectPublicKey: encKeys.publicKey,
+          commonName: "user",
+          role: badRole as "sheriff",
+          purpose: "enc",
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE);
+          return true;
+        },
+      );
+    }
+
+    // Algorithm mismatch
+    await assert.rejects(
+      issueIdentityCert({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        subjectPublicKey: signKeys.publicKey,
+        commonName: "bob",
+        role: "deputy",
+        purpose: "enc",
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_KEY);
+        return true;
+      },
+    );
+
+    // DN injection blocked
+    for (const badCn of ["alice,OU=ca:root", "a=b", "bad\nname", " leadspace", ""]) {
+      await assert.rejects(
+        issueIdentityCert({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          subjectPublicKey: signKeys.publicKey,
+          commonName: badCn,
+          role: "sheriff",
+          purpose: "sign",
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+
+    // Leaf cannot outlive CA
+    await assert.rejects(
+      issueIdentityCert({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        subjectPublicKey: signKeys.publicKey,
+        commonName: "alice",
+        role: "sheriff",
+        purpose: "sign",
+        validDays: 31,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+        return true;
+      },
+    );
+  });
+
+  it("blocks untrusted roots, forged certs, sub-CAs, bad keyUsage, role mismatch, skew, and multi-PEM bundles", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const evilKeys = await generateSigningKeyPair();
+    const leafKeys = await generateSigningKeyPair();
+
+    const ca = await createRootCa({ commonName: "Real CA", keyPair: caKeys, now: BASE_NOW });
+    const evilCa = await createRootCa({ commonName: "Evil CA", keyPair: evilKeys, now: BASE_NOW });
+    const validLeaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      validDays: 10,
+      now: BASE_NOW,
+    });
+
+    // Wrong root pin
+    await assert.rejects(
+      verifyCertificate({
+        cert: validLeaf.cert,
+        rootCert: evilCa.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.UNTRUSTED_ROOT);
+        return true;
+      },
+    );
+
+    // Cert signed by evil CA verified against real CA
+    const forgedLeaf = await issueIdentityCert({
+      caCert: evilCa.cert,
+      caPrivateKey: evilKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: forgedLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CERT);
+        return true;
+      },
+    );
+
+    // Role / purpose expectation mismatch
+    await assert.rejects(
+      verifyCertificate({
+        cert: validLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        expectedRole: "station",
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE);
+        return true;
+      },
+    );
+
+    // Multi-cert PEM bundle rejected
+    assert.throws(
+      () => parseCertificate(`${validLeaf.pem}\n${ca.pem}`),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CERT);
+        return true;
+      },
+    );
+
+    // Validity window with ±30s skew
+    const beforeSkewOk = new Date(BASE_NOW.getTime() - (CLOCK_SKEW_SECONDS - 1) * 1000);
+    const beforeSkewFail = new Date(BASE_NOW.getTime() - (CLOCK_SKEW_SECONDS + 2) * 1000);
+    const afterSkewFail = new Date(
+      validLeaf.cert.notAfter.getTime() + (CLOCK_SKEW_SECONDS + 2) * 1000,
+    );
+    await verifyCertificate({
+      cert: validLeaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      now: beforeSkewOk,
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: validLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: beforeSkewFail,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_NOT_YET_VALID);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: validLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: afterSkewFail,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_EXPIRED);
+        return true;
+      },
+    );
+
+    // Unauthorized sub-CA (cA=true) and extra keyUsage rejected
+    const caSki = ca.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const leafSki = await SubjectKeyIdentifierExtension.create(
+      leafKeys.publicKey,
+      false,
+      globalThis.crypto,
+    );
+    const subCaCert = await X509CertificateGenerator.create(
+      {
+        serialNumber: "1234",
+        subject: [{ CN: ["evil-sub"] }, { O: ["Deputy"] }, { OU: ["sheriff:sign"] }],
+        issuer: ca.cert.subjectName,
+        notBefore: BASE_NOW,
+        notAfter: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        publicKey: leafKeys.publicKey,
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new BasicConstraintsExtension(true, 0, true),
+          new KeyUsagesExtension(KeyUsageFlags.keyCertSign | KeyUsageFlags.digitalSignature, true),
+          leafSki,
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+        ],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: subCaCert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CERT);
+        return true;
+      },
+    );
+
+    const extraKuCert = await X509CertificateGenerator.create(
+      {
+        serialNumber: "5678",
+        subject: [{ CN: ["extra-ku"] }, { O: ["Deputy"] }, { OU: ["sheriff:sign"] }],
+        issuer: ca.cert.subjectName,
+        notBefore: BASE_NOW,
+        notAfter: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        publicKey: leafKeys.publicKey,
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new BasicConstraintsExtension(false, undefined, true),
+          new KeyUsagesExtension(
+            KeyUsageFlags.digitalSignature | KeyUsageFlags.keyAgreement,
+            true,
+          ),
+          leafSki,
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+        ],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: extraKuCert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE);
+        return true;
+      },
+    );
+  });
+
+  it("enforces ca.crl revocation (with leading-zero normalization), rollback, expiry, and missing cRLNumber/nextUpdate", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const evilKeys = await generateSigningKeyPair();
+    const leafKeys = await generateSigningKeyPair();
+
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const evilCa = await createRootCa({ commonName: "Evil", keyPair: evilKeys, now: BASE_NOW });
+    const leaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "bob",
+      role: "deputy",
+      purpose: "sign",
+      serialNumber: "000a",
+      now: BASE_NOW,
+    });
+
+    const crl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      entries: [{ serialNumber: "0A", reason: X509CrlReason.keyCompromise }],
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const verifiedCrl1 = await verifyCaCrl({
+      crl: crl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    assert.equal(verifiedCrl1.revokedSerials.has("a"), true);
+
+    // Revoked cert rejected via both raw CRL and pre-verified CRL
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        crl: crl1.pem,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedCrl1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+
+    // Issuing CRL with non-monotonic cRLNumber blocked
+    await assert.rejects(
+      issueCaCrl({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        crlNumber: 1,
+        previousCrl: crl1.crl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+
+    // Verifying older CRL against higher watermark blocked
+    await assert.rejects(
+      verifyCaCrl({
+        crl: crl1.crl,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+
+    // Expired CRL blocked
+    await assert.rejects(
+      verifyCaCrl({
+        crl: crl1.crl,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: new Date(crl1.nextUpdate.getTime() + (CLOCK_SKEW_SECONDS + 2) * 1000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_EXPIRED);
+        return true;
+      },
+    );
+
+    // CRL signed by wrong CA blocked
+    const evilCrl = await issueCaCrl({
+      caCert: evilCa.cert,
+      caPrivateKey: evilKeys.privateKey,
+      crlNumber: 9,
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      verifyCaCrl({
+        crl: evilCrl.crl,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Missing cRLNumber / missing nextUpdate / non-minimal DER INTEGER blocked
+    const caSki = ca.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const noNumberCrl = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [new AuthorityKeyIdentifierExtension(caSki.keyId, false)],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      verifyCaCrl({
+        crl: noNumberCrl,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    const noNextUpdateCrl = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      verifyCaCrl({
+        crl: noNextUpdateCrl,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Non-minimal, negative, zero, and critical cRLNumber DER extensions blocked
+    const badCrlNumberExts = [
+      new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x02, 0x00, 0x01])),
+      new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0xff])),
+      new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x00])),
+      new Extension(OID_CRL_NUMBER, true, new Uint8Array([0x02, 0x01, 0x01])),
+    ];
+    for (const badExt of badCrlNumberExts) {
+      const badCrl = await X509CrlGenerator.create(
+        {
+          issuer: ca.cert.subjectName,
+          thisUpdate: BASE_NOW,
+          nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+          signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+          signingKey: caKeys.privateKey,
+          extensions: [
+            new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+            badExt,
+          ],
+        },
+        globalThis.crypto,
+      );
+      await assert.rejects(
+        verifyCaCrl({
+          crl: badCrl,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+
+    // cRLNumber >= 128 tests positive ASN.1 0x00 high-bit padding encoding & decoding
+    const crl128 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 128,
+      previousCrl: crl1.crl,
+      now: BASE_NOW,
+    });
+    const verified128 = await verifyCaCrl({
+      crl: crl128.crl,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 128,
+      now: BASE_NOW,
+    });
+    assert.equal(verified128.crlNumber, 128);
+    assert.equal(verified128.revokedSerials.has("a"), true);
+  });
+
+  it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const oldKeys = await generateSigningKeyPair();
+    const newKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const oldCert = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: oldKeys.publicKey,
+      commonName: "station-1",
+      role: "station",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const initialCrl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      entries: [{ serialNumber: "ff", reason: X509CrlReason.keyCompromise }],
+      now: BASE_NOW,
+    });
+
+    // Rejects rotating onto the exact same public key
+    await assert.rejects(
+      rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: oldKeys.publicKey,
+        crlNumber: 2,
+        previousCrl: initialCrl.crl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+        return true;
+      },
+    );
+
+    const rotated = await rotateIdentityKey({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      oldCert: oldCert.pem,
+      newPublicKey: newKeys.publicKey,
+      crlNumber: 2,
+      previousCrl: initialCrl.pem,
+      now: BASE_NOW,
+    });
+    assert.equal(rotated.cert.role, "station");
+    assert.equal(rotated.cert.purpose, "sign");
+    assert.notEqual(rotated.cert.kid, oldCert.kid);
+
+    const verifiedCrl = await verifyCaCrl({
+      crl: rotated.crl.pem,
+      rootCert: ca.pem,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 2,
+      now: BASE_NOW,
+    });
+    assert.equal(verifiedCrl.revokedSerials.has("ff"), true);
+    assert.equal(verifiedCrl.revokedSerials.has(oldCert.serialNumber), true);
+
+    await assert.rejects(
+      verifyCertificate({
+        cert: oldCert.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+    const verifiedNew = await verifyCertificate({
+      cert: rotated.cert.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      verifiedCrl,
+      expectedRole: "station",
+      expectedPurpose: "sign",
+      now: BASE_NOW,
+    });
+    assert.equal(verifiedNew.kid, rotated.cert.kid);
+  });
+
+  it("produces RFC 5280 certs and CRLs verified by openssl CLI", async (t) => {
+    try {
+      execFileSync("openssl", ["version"], { stdio: "ignore" });
+    } catch {
+      t.skip("openssl binary not available");
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "deputy-pki-"));
+    try {
+      const caKeys = await generateSigningKeyPair();
+      const oldKeys = await generateSigningKeyPair();
+      const newKeys = await generateSigningKeyPair();
+      const now = new Date();
+
+      const ca = await createRootCa({ commonName: "Deputy Root", keyPair: caKeys, now });
+      const oldCert = await issueIdentityCert({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        subjectPublicKey: oldKeys.publicKey,
+        commonName: "alice",
+        role: "sheriff",
+        purpose: "sign",
+        now,
+      });
+      const rotated = await rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: newKeys.publicKey,
+        crlNumber: 128,
+        now,
+      });
+
+      const caPath = join(dir, "ca.pem");
+      const oldPath = join(dir, "old.pem");
+      const newPath = join(dir, "new.pem");
+      const crlPath = join(dir, "ca.crl.pem");
+      writeFileSync(caPath, ca.pem);
+      writeFileSync(oldPath, oldCert.pem);
+      writeFileSync(newPath, rotated.cert.pem);
+      writeFileSync(crlPath, rotated.crl.pem);
+
+      // Fingerprint parity with openssl
+      const fpOut = execFileSync(
+        "openssl",
+        ["x509", "-in", caPath, "-noout", "-fingerprint", "-sha256"],
+        { encoding: "utf8" },
+      );
+      const opensslFp = fpOut.split("=")[1]?.trim().replaceAll(":", "").toLowerCase();
+      assert.equal(opensslFp, ca.fingerprint);
+
+      // CRL parses cleanly and exposes CRL Number 128
+      const crlText = execFileSync(
+        "openssl",
+        ["crl", "-in", crlPath, "-noout", "-text"],
+        { encoding: "utf8" },
+      );
+      assert.match(crlText, /CRL Number:\s*\n\s*128\b/);
+
+      // New cert passes openssl verify with CRL check
+      const verifyOk = execFileSync(
+        "openssl",
+        ["verify", "-crl_check", "-CAfile", caPath, "-CRLfile", crlPath, newPath],
+        { encoding: "utf8" },
+      );
+      assert.match(verifyOk, /: OK/);
+
+      // Revoked cert fails openssl verify with CRL check
+      assert.throws(() =>
+        execFileSync(
+          "openssl",
+          ["verify", "-crl_check", "-CAfile", caPath, "-CRLfile", crlPath, oldPath],
+          { encoding: "utf8", stdio: "pipe" },
+        ),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
