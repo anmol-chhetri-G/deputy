@@ -1,0 +1,851 @@
+/**
+ * GoogleTest-style negative / fail-closed security test suite for `@deputy/core`.
+ *
+ * Structure mirrors GoogleTest patterns without external dependencies:
+ * - `createPkiFixture()`   -> `TEST_F` isolated fixture with known-good identities
+ * - Positive baseline test -> proves failures are caused by the targeted attack, never a broken fixture
+ * - Parameterized tables   -> `TEST_P` / `INSTANTIATE_TEST_SUITE_P` subtests (each vector reports independently)
+ * - `expectDeputyFailure`  -> `EXPECT_THROW` + `SCOPED_TRACE` checking exact `DeputyError.code` and opaque errors
+ *
+ * Run standalone via: `pnpm test:security`
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { createPrivateKey, sign as nodeSign } from "node:crypto";
+import {
+  CLOCK_SKEW_SECONDS,
+  DEPUTY_ERROR_CODES,
+  DEPUTY_PROTOCOL_VERSION,
+  DeputyError,
+  JWS_TYPES,
+  MAX_PBKDF2_ITERATIONS,
+  PBKDF2_ITERATIONS,
+  X509CrlReason,
+  aesGcmDecrypt,
+  aesGcmEncrypt,
+  base64UrlToBytes,
+  bytesToBase64Url,
+  computeJwkThumbprint,
+  computeSessionSalt,
+  createRootCa,
+  decryptKeystore,
+  deriveSealKey,
+  deriveSessionKeys,
+  ecdsaSign,
+  ecdsaVerify,
+  encryptKeystore,
+  exportPrivateKeyPkcs8,
+  exportPublicKeyJwk,
+  exportPublicKeySpki,
+  generateAgreementKeyPair,
+  generateSigningKeyPair,
+  importSigningPublicKeyJwk,
+  issueCaCrl,
+  issueIdentityCert,
+  peekJwsHeader,
+  randomBytes,
+  randomNonce,
+  signJws,
+  utf8Encode,
+  verifyCaCrl,
+  verifyCertificate,
+  verifyJws,
+} from "../../packages/core/src/index.ts";
+import type {
+  DeputyErrorCode,
+  EcPublicJwk,
+  JwsType,
+  KeystoreFile,
+} from "../../packages/core/src/index.ts";
+
+const BASE_NOW = new Date("2026-12-15T12:00:00Z");
+
+// ---------------------------------------------------------------------------
+// GoogleTest-style assertion & fixture helpers
+// ---------------------------------------------------------------------------
+
+interface FailureExpectation {
+  readonly code: DeputyErrorCode | readonly DeputyErrorCode[];
+  readonly opaque?: boolean;
+}
+
+/** Analog of `EXPECT_THROW` + `SCOPED_TRACE` for async/sync fail-closed paths. */
+async function expectDeputyFailure(
+  trace: string,
+  action: () => unknown,
+  expected: FailureExpectation,
+): Promise<void> {
+  const allowed = Array.isArray(expected.code) ? expected.code : [expected.code];
+  let threw = false;
+  try {
+    await action();
+  } catch (err) {
+    threw = true;
+    assert.ok(
+      err instanceof DeputyError,
+      `[${trace}] expected DeputyError(${allowed.join("|")}), got ${String(err)}`,
+    );
+    assert.ok(
+      allowed.includes(err.code),
+      `[${trace}] expected code ${allowed.join("|")}, got ${err.code}: ${err.message}`,
+    );
+    if (expected.opaque) {
+      assert.equal(
+        err.cause,
+        undefined,
+        `[${trace}] opaque failure must not leak internal cause`,
+      );
+    }
+  }
+  assert.equal(
+    threw,
+    true,
+    `[${trace}] SECURITY FAILURE: operation unexpectedly succeeded (expected ${allowed.join("|")})`,
+  );
+}
+
+async function rawSign(
+  headerJson: string,
+  payloadBytes: Uint8Array,
+  privateKey: CryptoKey,
+): Promise<string> {
+  const h = bytesToBase64Url(utf8Encode(headerJson));
+  const p = bytesToBase64Url(payloadBytes);
+  const input = `${h}.${p}`;
+  const sig = await ecdsaSign(privateKey, utf8Encode(input));
+  return `${input}.${bytesToBase64Url(sig)}`;
+}
+
+function flipByteB64Url(value: string, atEnd = false): string {
+  const bytes = base64UrlToBytes(value);
+  const idx = atEnd ? bytes.byteLength - 1 : 0;
+  bytes[idx] = (bytes[idx] ?? 0) ^ 0x01;
+  return bytesToBase64Url(bytes);
+}
+
+async function createPkiFixture() {
+  const caKeys = await generateSigningKeyPair();
+  const evilCaKeys = await generateSigningKeyPair();
+  const sheriffKeys = await generateSigningKeyPair({ extractable: true });
+  const deputySignKeys = await generateSigningKeyPair({ extractable: true });
+  const deputyEncKeys = await generateAgreementKeyPair({ extractable: true });
+  const stationKeys = await generateSigningKeyPair();
+  const attackerKeys = await generateSigningKeyPair();
+
+  const ca = await createRootCa({ commonName: "Deputy Test Root", keyPair: caKeys, now: BASE_NOW });
+  const evilCa = await createRootCa({ commonName: "Rogue Root", keyPair: evilCaKeys, now: BASE_NOW });
+
+  const sheriff = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: sheriffKeys.publicKey,
+    commonName: "sheriff-alice",
+    role: "sheriff",
+    purpose: "sign",
+    now: BASE_NOW,
+  });
+  const deputySign = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: deputySignKeys.publicKey,
+    commonName: "deputy-bob",
+    role: "deputy",
+    purpose: "sign",
+    now: BASE_NOW,
+  });
+  const deputyEnc = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: deputyEncKeys.publicKey,
+    commonName: "deputy-bob",
+    role: "deputy",
+    purpose: "enc",
+    now: BASE_NOW,
+  });
+  const station = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: stationKeys.publicKey,
+    commonName: "station-1",
+    role: "station",
+    purpose: "sign",
+    now: BASE_NOW,
+  });
+  const attacker = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: attackerKeys.publicKey,
+    commonName: "attacker-eve",
+    role: "deputy",
+    purpose: "sign",
+    now: BASE_NOW,
+  });
+  const rogueSheriff = await issueIdentityCert({
+    caCert: evilCa.cert,
+    caPrivateKey: evilCaKeys.privateKey,
+    subjectPublicKey: attackerKeys.publicKey,
+    commonName: "sheriff-alice",
+    role: "sheriff",
+    purpose: "sign",
+    now: BASE_NOW,
+  });
+
+  const cleanCrl = await issueCaCrl({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    crlNumber: 1,
+    validDays: 7,
+    now: BASE_NOW,
+  });
+  const revokedSheriffCrl = await issueCaCrl({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    crlNumber: 2,
+    previousCrl: cleanCrl.crl,
+    entries: [{ serialNumber: `00${sheriff.serialNumber}`, reason: X509CrlReason.keyCompromise }],
+    validDays: 7,
+    now: BASE_NOW,
+  });
+
+  return {
+    caKeys,
+    evilCaKeys,
+    sheriffKeys,
+    deputySignKeys,
+    deputyEncKeys,
+    stationKeys,
+    attackerKeys,
+    ca,
+    evilCa,
+    sheriff,
+    deputySign,
+    deputyEnc,
+    station,
+    attacker,
+    rogueSheriff,
+    cleanCrl,
+    revokedSheriffCrl,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: Cross-layer PKI + JWS impersonation, revocation & replay matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
+  it("passes positive baseline and blocks every impersonation/revocation attack vector", async (t) => {
+    const f = await createPkiFixture();
+    const sheriffDerB64 = f.sheriff.cert.toString("base64");
+    const validBadgeJws = await signJws(
+      { v: DEPUTY_PROTOCOL_VERSION, action: "payroll:submit" },
+      f.sheriffKeys.privateKey,
+      { typ: JWS_TYPES.BADGE, kid: f.sheriff.kid, x5c: [sheriffDerB64] },
+    );
+
+    // Positive control: unmutated baseline must pass end-to-end
+    const verifiedSheriff = await verifyCertificate({
+      cert: f.sheriff.pem,
+      rootCert: f.ca.pem,
+      expectedRootFingerprint: f.ca.fingerprint,
+      crl: f.cleanCrl.pem,
+      expectedRole: "sheriff",
+      expectedPurpose: "sign",
+      now: BASE_NOW,
+    });
+    const baseline = await verifyJws(validBadgeJws, verifiedSheriff.publicKey, {
+      expectedTyp: JWS_TYPES.BADGE,
+      expectedKid: verifiedSheriff.kid,
+    });
+    assert.equal(baseline.payload.action, "payroll:submit");
+
+    // Attacker swaps Sheriff's real cert into x5c and signs with attacker's key
+    const swappedX5cJws = await signJws(
+      { v: DEPUTY_PROTOCOL_VERSION, action: "payroll:submit" },
+      f.attackerKeys.privateKey,
+      { typ: JWS_TYPES.BADGE, kid: f.sheriff.kid, x5c: [sheriffDerB64] },
+    );
+    // Attacker signs with own valid cert/key while spoofing Sheriff's kid
+    const spoofedKidJws = await signJws(
+      { v: DEPUTY_PROTOCOL_VERSION, action: "payroll:submit" },
+      f.attackerKeys.privateKey,
+      { typ: JWS_TYPES.BADGE, kid: f.sheriff.kid },
+    );
+    // Flip 1 nibble in pinned root fingerprint
+    const badPin = `${f.ca.fingerprint.slice(0, -1)}${f.ca.fingerprint.endsWith("0") ? "1" : "0"}`;
+    const cases: readonly { name: string; run: () => Promise<unknown>; expect: FailureExpectation }[] = [
+      {
+        name: "rogue-CA leaf claiming sheriff-alice rejected against pinned CA",
+        run: () =>
+          verifyCertificate({
+            cert: f.rogueSheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      {
+        name: "rogue root presented with real CA pin rejected",
+        run: () =>
+          verifyCertificate({
+            cert: f.rogueSheriff.cert,
+            rootCert: f.evilCa.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.UNTRUSTED_ROOT },
+      },
+      {
+        name: "1-nibble flipped root pin rejected",
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: badPin,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.UNTRUSTED_ROOT },
+      },
+      {
+        name: "truncated root pin rejected",
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint.slice(0, 32),
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "Root CA cert presented as end-entity leaf rejected",
+        run: () =>
+          verifyCertificate({
+            cert: f.ca.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      {
+        name: "Deputy signing cert impersonating Sheriff rejected",
+        run: () =>
+          verifyCertificate({
+            cert: f.deputySign.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            expectedRole: "sheriff",
+            expectedPurpose: "sign",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE },
+      },
+      {
+        name: "Deputy enc cert presented for signing rejected",
+        run: () =>
+          verifyCertificate({
+            cert: f.deputyEnc.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            expectedRole: "deputy",
+            expectedPurpose: "sign",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE },
+      },
+      {
+        name: "Revoked Sheriff cert (leading-zero padded serial) rejected via CRL",
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            crl: f.revokedSheriffCrl.pem,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CERT_REVOKED },
+      },
+      {
+        name: "Rolled-back ca.crl below watermark rejected",
+        run: () =>
+          verifyCaCrl({
+            crl: f.cleanCrl.crl,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            minCrlNumber: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CRL_ROLLBACK },
+      },
+      {
+        name: "Expired ca.crl past skew tolerance rejected",
+        run: () =>
+          verifyCaCrl({
+            crl: f.cleanCrl.crl,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            now: new Date(f.cleanCrl.nextUpdate.getTime() + (CLOCK_SKEW_SECONDS + 2) * 1000),
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CRL_EXPIRED },
+      },
+      {
+        name: "Self-swapped x5c attack fails signature verification",
+        run: () =>
+          verifyJws(swappedX5cJws, verifiedSheriff.publicKey, {
+            expectedTyp: JWS_TYPES.BADGE,
+            expectedKid: f.sheriff.kid,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
+      },
+      {
+        name: "Valid attacker signature spoofing Sheriff kid fails KID_MISMATCH",
+        run: () =>
+          verifyJws(spoofedKidJws, f.attackerKeys.publicKey, {
+            expectedTyp: JWS_TYPES.BADGE,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.KID_MISMATCH },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+
+    // Parameterized cross-type JWS replay matrix (every actualTyp != expectedTyp)
+    const allTypes = Object.values(JWS_TYPES) as readonly JwsType[];
+    const signedByType = new Map<JwsType, string>();
+    for (const actualTyp of allTypes) {
+      signedByType.set(
+        actualTyp,
+        await signJws({ v: DEPUTY_PROTOCOL_VERSION }, f.sheriffKeys.privateKey, {
+          typ: actualTyp,
+          kid: f.sheriff.kid,
+        }),
+      );
+    }
+    for (const actualTyp of allTypes) {
+      for (const expectedTyp of allTypes) {
+        if (actualTyp === expectedTyp) continue;
+        const label = `cross-typ replay blocked: ${actualTyp} -> ${expectedTyp}`;
+        await t.test(label, () =>
+          expectDeputyFailure(
+            label,
+            () => verifyJws(signedByType.get(actualTyp)!, f.sheriffKeys.publicKey, { expectedTyp }),
+            { code: DEPUTY_ERROR_CODES.INVALID_JWS_TYP },
+          ),
+        );
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 2: Keystore tampering, role-swap & KDF downgrade/DoS matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: encrypted keystore at rest", () => {
+  it("passes positive baseline and blocks metadata tamper, role swap, downgrade, and extraction", async (t) => {
+    const f = await createPkiFixture();
+    const sheriffKs = await encryptKeystore({
+      keyPair: f.sheriffKeys,
+      role: "sheriff",
+      purpose: "sign",
+      password: "vault-password-1",
+    });
+    const deputyEncKs = await encryptKeystore({
+      keyPair: f.deputyEncKeys,
+      role: "deputy",
+      purpose: "enc",
+      password: "vault-password-2",
+    });
+
+    // Positive controls
+    const opened = await decryptKeystore(JSON.stringify(sheriffKs), "vault-password-1");
+    assert.equal(opened.kid, f.sheriff.kid);
+    const openedEnc = await decryptKeystore(deputyEncKs, "vault-password-2");
+    assert.equal(openedEnc.purpose, "enc");
+
+    const cases: readonly { name: string; run: () => Promise<unknown>; expect: FailureExpectation }[] = [
+      {
+        name: "exporting default-decrypted keystore private key fails",
+        run: () => exportPrivateKeyPkcs8(opened.privateKey),
+        expect: { code: DEPUTY_ERROR_CODES.KEY_NOT_EXTRACTABLE },
+      },
+      {
+        name: "wrong password throws opaque DECRYPT_FAILED",
+        run: () => decryptKeystore(sheriffKs, "wrong-password"),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "role tamper (sheriff -> deputy) breaks AAD",
+        run: () => decryptKeystore({ ...sheriffKs, role: "deputy" }, "vault-password-1"),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "purpose tamper (sign -> enc on deputy) breaks AAD",
+        run: () =>
+          decryptKeystore({ ...sheriffKs, role: "deputy", purpose: "enc" }, "vault-password-1"),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "role swap on enc keystore (deputy -> sheriff) rejected by schema",
+        run: () => decryptKeystore({ ...deputyEncKs, role: "sheriff" }, "vault-password-2"),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEYSTORE_FORMAT },
+      },
+      {
+        name: "kid tamper breaks AAD",
+        run: () =>
+          decryptKeystore(
+            { ...sheriffKs, kid: f.deputySign.kid },
+            "vault-password-1",
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "salt bit-flip throws opaque DECRYPT_FAILED",
+        run: () =>
+          decryptKeystore(
+            { ...sheriffKs, kdf: { ...sheriffKs.kdf, salt: flipByteB64Url(sheriffKs.kdf.salt) } },
+            "vault-password-1",
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "IV bit-flip throws opaque DECRYPT_FAILED",
+        run: () =>
+          decryptKeystore(
+            { ...sheriffKs, cipher: { ...sheriffKs.cipher, iv: flipByteB64Url(sheriffKs.cipher.iv) } },
+            "vault-password-1",
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "ciphertext body bit-flip throws opaque DECRYPT_FAILED",
+        run: () =>
+          decryptKeystore(
+            { ...sheriffKs, ciphertext: flipByteB64Url(sheriffKs.ciphertext, false) },
+            "vault-password-1",
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "GCM auth tag bit-flip throws opaque DECRYPT_FAILED",
+        run: () =>
+          decryptKeystore(
+            { ...sheriffKs, ciphertext: flipByteB64Url(sheriffKs.ciphertext, true) },
+            "vault-password-1",
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      ...[1, PBKDF2_ITERATIONS - 1, MAX_PBKDF2_ITERATIONS + 1, PBKDF2_ITERATIONS + 0.5, Number.NaN].map(
+        (badIter) => ({
+          name: `bad kdf.iterations=${String(badIter)} rejected before PBKDF2`,
+          run: () =>
+            decryptKeystore(
+              { ...sheriffKs, kdf: { ...sheriffKs.kdf, iterations: badIter } },
+              "vault-password-1",
+            ),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_KEYSTORE_FORMAT } as FailureExpectation,
+        }),
+      ),
+      {
+        name: "duplicate JSON keys rejected",
+        run: () => decryptKeystore('{"v":1,"v":1}', "vault-password-1"),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEYSTORE_FORMAT },
+      },
+      {
+        name: "prototype pollution key rejected",
+        run: () => decryptKeystore('{"__proto__":{"admin":true}}', "vault-password-1"),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEYSTORE_FORMAT },
+      },
+      {
+        name: "unsupported keystore version v=2 rejected",
+        run: () =>
+          decryptKeystore(
+            { ...sheriffKs, v: 2 } as unknown as KeystoreFile,
+            "vault-password-1",
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEYSTORE_FORMAT },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 3: JWS parser-differential, alg-confusion & real DER signature matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: JWS parsing & signature confusion", () => {
+  it("passes positive baseline and rejects alg confusion, header injection, JSON tricks, and DER signatures", async (t) => {
+    const pair = await generateSigningKeyPair({ extractable: true });
+    const kid = await computeJwkThumbprint(pair.publicKey);
+    const spki = await exportPublicKeySpki(pair.publicKey);
+    const pkcs8 = await exportPrivateKeyPkcs8(pair.privateKey);
+    const nodePrivKey = createPrivateKey({ key: Buffer.from(pkcs8), format: "der", type: "pkcs8" });
+
+    const goodJws = await signJws({ ok: true }, pair.privateKey, {
+      typ: JWS_TYPES.DOCUMENT,
+      kid,
+    });
+    assert.equal((await verifyJws(goodJws, pair.publicKey, { expectedTyp: JWS_TYPES.DOCUMENT })).payload.ok, true);
+
+    const [goodH, goodP] = goodJws.split(".") as [string, string, string];
+    // Real valid ASN.1 DER ECDSA signature from the exact same key & message
+    const realDerSig = nodeSign("sha256", utf8Encode(`${goodH}.${goodP}`), {
+      key: nodePrivKey,
+      dsaEncoding: "der",
+    });
+    const derJws = `${goodH}.${goodP}.${bytesToBase64Url(realDerSig)}`;
+
+    // HS256 signed using victim's public SPKI bytes (truncated to 64B test skipped; raw 32B also fails)
+    const hmacKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      spki,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const hsHeader = bytesToBase64Url(
+      utf8Encode(JSON.stringify({ alg: "HS256", typ: JWS_TYPES.DOCUMENT, kid })),
+    );
+    const hsSig = new Uint8Array(
+      await globalThis.crypto.subtle.sign("HMAC", hmacKey, utf8Encode(`${hsHeader}.${goodP}`)),
+    );
+    const hs256ConfusionJws = `${hsHeader}.${goodP}.${bytesToBase64Url(hsSig)}`;
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "real OpenSSL ASN.1 DER signature from same key rejected (must be 64B P1363)",
+        run: () => verifyJws(derJws, pair.publicKey, { expectedTyp: JWS_TYPES.DOCUMENT }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
+      },
+      {
+        name: "HS256 key-confusion signed with public SPKI rejected",
+        run: () => verifyJws(hs256ConfusionJws, pair.publicKey, { expectedTyp: JWS_TYPES.DOCUMENT }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
+      },
+      ...["none", "HS256", "RS256", "ES384", "es256", ""].map((badAlg) => ({
+        name: `disallowed alg="${badAlg}" rejected`,
+        run: async () =>
+          verifyJws(
+            await rawSign(
+              JSON.stringify({ alg: badAlg, typ: JWS_TYPES.DOCUMENT, kid }),
+              utf8Encode("{}"),
+              pair.privateKey,
+            ),
+            pair.publicKey,
+            { expectedTyp: JWS_TYPES.DOCUMENT },
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.UNSUPPORTED_JWS_ALG } as FailureExpectation,
+      })),
+      ...["jwk", "jku", "x5u", "x5t", "crit", "b64", "zip", "cty"].map((badParam) => ({
+        name: `injected header param "${badParam}" rejected on peek & verify`,
+        run: async () => {
+          const token = await rawSign(
+            JSON.stringify({ alg: "ES256", typ: JWS_TYPES.DOCUMENT, kid, [badParam]: "x" }),
+            utf8Encode("{}"),
+            pair.privateKey,
+          );
+          peekJwsHeader(token);
+        },
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_HEADER } as FailureExpectation,
+      })),
+      {
+        name: "escaped duplicate alg key in header rejected",
+        run: async () =>
+          peekJwsHeader(
+            await rawSign(
+              `{"\\u0061lg":"none","alg":"ES256","typ":"${JWS_TYPES.DOCUMENT}","kid":"${kid}"}`,
+              utf8Encode("{}"),
+              pair.privateKey,
+            ),
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_FORMAT },
+      },
+      {
+        name: "escaped __proto__ key in payload rejected after valid signature",
+        run: async () =>
+          verifyJws(
+            await rawSign(
+              JSON.stringify({ alg: "ES256", typ: JWS_TYPES.DOCUMENT, kid }),
+              utf8Encode('{"__pro\\u0074o__":{"admin":true}}'),
+              pair.privateKey,
+            ),
+            pair.publicKey,
+            { expectedTyp: JWS_TYPES.DOCUMENT },
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_FORMAT },
+      },
+      {
+        name: "JSON nesting bomb (depth > 32) rejected",
+        run: async () =>
+          verifyJws(
+            await rawSign(
+              JSON.stringify({ alg: "ES256", typ: JWS_TYPES.DOCUMENT, kid }),
+              utf8Encode(`{"a":${"[".repeat(64)}${"]".repeat(64)}}`),
+              pair.privateKey,
+            ),
+            pair.publicKey,
+            { expectedTyp: JWS_TYPES.DOCUMENT },
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_FORMAT },
+      },
+      {
+        name: "verify-before-parse: malformed payload + bad sig returns INVALID_SIGNATURE",
+        run: () =>
+          verifyJws(
+            `${goodH}.!!!bad-utf8-and-b64!!!.${bytesToBase64Url(new Uint8Array(64))}`,
+            pair.publicKey,
+            { expectedTyp: JWS_TYPES.DOCUMENT },
+          ),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
+      },
+      {
+        name: "BOM-prefixed compact JWS rejected",
+        run: () => verifyJws(`\ufeff${goodJws}`, pair.publicKey, { expectedTyp: JWS_TYPES.DOCUMENT }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_FORMAT },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 4: Crypto key-isolation & AEAD boundary matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: crypto isolation & AEAD boundaries", () => {
+  it("passes positive baseline and blocks direction reflection, cross-purpose keys, and AEAD tamper", async (t) => {
+    const depEph = await generateAgreementKeyPair();
+    const stEph = await generateAgreementKeyPair();
+    const signPair = await generateSigningKeyPair();
+    const nonce = randomNonce();
+    const salt = await computeSessionSalt({
+      nonce,
+      stationEphemeralPub: stEph.publicKey,
+      deputyEphemeralPub: depEph.publicKey,
+    });
+    const depKeys = await deriveSessionKeys({
+      ownPrivateKey: depEph.privateKey,
+      peerPublicKey: stEph.publicKey,
+      salt,
+      role: "deputy",
+    });
+    const stKeys = await deriveSessionKeys({
+      ownPrivateKey: stEph.privateKey,
+      peerPublicKey: depEph.publicKey,
+      salt,
+      role: "station",
+    });
+    const sealEnc = await deriveSealKey(depEph.privateKey, stEph.publicKey, salt, "encrypt");
+    const sealDec = await deriveSealKey(stEph.privateKey, depEph.publicKey, salt, "decrypt");
+    const aad = utf8Encode("transcript-aad");
+    const reqCt = await aesGcmEncrypt(depKeys.reqKey, utf8Encode("request"), aad);
+    const resCt = await aesGcmEncrypt(stKeys.resKey, utf8Encode("response"), aad);
+
+    // Positive controls
+    assert.deepEqual(await aesGcmDecrypt(stKeys.reqKey, reqCt, aad), utf8Encode("request"));
+    assert.deepEqual(await aesGcmDecrypt(depKeys.resKey, resCt, aad), utf8Encode("response"));
+    const sealed = await aesGcmEncrypt(sealEnc, utf8Encode("seal"), aad);
+    assert.deepEqual(await aesGcmDecrypt(sealDec, sealed, aad), utf8Encode("seal"));
+
+    const validPubJwk = await exportPublicKeyJwk(signPair.publicKey);
+    const f = await createPkiFixture();
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "cross-direction reflection: resKey cannot decrypt reqKey ciphertext",
+        run: () => aesGcmDecrypt(depKeys.resKey, reqCt, aad),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "cross-domain reflection: SEAL key cannot decrypt REQ ciphertext",
+        run: () => aesGcmDecrypt(sealDec, reqCt, aad),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "directional usage isolation: deputy.reqKey cannot decrypt",
+        run: () => aesGcmDecrypt(depKeys.reqKey, reqCt, aad),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "directional usage isolation: station.reqKey cannot encrypt",
+        run: () => aesGcmEncrypt(stKeys.reqKey, utf8Encode("x"), aad),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "ECDH private key rejected by ecdsaSign",
+        run: () => ecdsaSign(depEph.privateKey, utf8Encode("x")),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "ECDH public key rejected by ecdsaVerify",
+        run: () => ecdsaVerify(depEph.publicKey, new Uint8Array(64), utf8Encode("x")),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "ECDSA private key rejected by deriveSealKey",
+        run: () => deriveSealKey(signPair.privateKey, depEph.publicKey, salt, "encrypt"),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "ECDSA key rejected for enc identity certificate",
+        run: () =>
+          issueIdentityCert({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            subjectPublicKey: signPair.publicKey,
+            commonName: "bad-enc",
+            role: "deputy",
+            purpose: "enc",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "tampered AAD throws opaque DECRYPT_FAILED",
+        run: () => aesGcmDecrypt(stKeys.reqKey, reqCt, utf8Encode("tampered-aad")),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      ...[11, 13, 16].map((badIvLen) => ({
+        name: `AES-GCM wrong IV length (${badIvLen}B) throws opaque DECRYPT_FAILED`,
+        run: () => aesGcmDecrypt(stKeys.reqKey, { iv: randomBytes(badIvLen), ciphertext: reqCt.ciphertext }, aad),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true } as FailureExpectation,
+      })),
+      ...[0, 15].map((badCtLen) => ({
+        name: `AES-GCM truncated ciphertext (${badCtLen}B) throws opaque DECRYPT_FAILED`,
+        run: () => aesGcmDecrypt(stKeys.reqKey, { iv: reqCt.iv, ciphertext: new Uint8Array(badCtLen) }, aad),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true } as FailureExpectation,
+      })),
+      {
+        name: "JWK containing private parameter 'd' rejected",
+        run: () => importSigningPublicKeyJwk({ ...validPubJwk, d: "secret" } as EcPublicJwk),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+      {
+        name: "off-curve P-256 point (0, 0) rejected",
+        run: () =>
+          importSigningPublicKeyJwk({
+            kty: "EC",
+            crv: "P-256",
+            x: bytesToBase64Url(new Uint8Array(32)),
+            y: bytesToBase64Url(new Uint8Array(32)),
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});

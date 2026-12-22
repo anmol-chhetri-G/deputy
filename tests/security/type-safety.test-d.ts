@@ -1,0 +1,214 @@
+/**
+ * Compile-time negative type-safety safeguards (`pnpm typecheck`).
+ *
+ * GoogleTest analogy: compile-time death tests for TypeScript contracts.
+ * If any signature below is accidentally loosened (e.g., making `aad` or
+ * `expectedTyp` optional, allowing `jwk` in JWS headers, allowing `"ca"` as a
+ * leaf cert role, or permitting caller-supplied GCM IVs), `tsc --noEmit` fails
+ * immediately with `Unused '@ts-expect-error' directive`.
+ *
+ * Never executed at runtime (`.test-d.ts` suffix).
+ */
+
+import {
+  DEPUTY_ERROR_CODES,
+  DEPUTY_PROTOCOL_VERSION,
+  DeputyError,
+  HKDF_INFO,
+  JWS_TYPES,
+  aesGcmDecrypt,
+  aesGcmEncrypt,
+  deriveSealKey,
+  deriveSessionKeys,
+  issueIdentityCert,
+  signJws,
+  verifyCertificate,
+  verifyJws,
+} from "../../packages/core/src/index.ts";
+import type {
+  BadgeClaims,
+  Bytes,
+  EcPublicJwk,
+  EncryptedPayload,
+  JwsProtectedHeader,
+  KeystoreFile,
+  PoPTranscriptClaims,
+  UseReceiptClaims,
+} from "../../packages/core/src/index.ts";
+
+// Internal helpers must not leak from the package entrypoint
+// @ts-expect-error parseJsonObjectStrict is internal and must not be re-exported
+import type { parseJsonObjectStrict as _internalLeak } from "../../packages/core/src/index.ts";
+void (0 as unknown as _internalLeak);
+
+export function _verifyNegativeTypeContracts(
+  key: CryptoKey,
+  bytes: Bytes,
+  sharedBytes: Uint8Array<ArrayBufferLike>,
+  jws: string,
+  certPem: string,
+  pin: string,
+  ks: KeystoreFile,
+  err: DeputyError,
+): void {
+  // Protocol version literal & constant immutability
+  // @ts-expect-error protocol version must stay literal 1
+  const _badVersion: typeof DEPUTY_PROTOCOL_VERSION = 2;
+  // @ts-expect-error JWS_TYPES must remain readonly
+  JWS_TYPES.BADGE = "other+jws";
+  // @ts-expect-error HKDF_INFO must remain readonly
+  HKDF_INFO.SEAL = "OTHER";
+  // @ts-expect-error DEPUTY_ERROR_CODES must remain readonly
+  DEPUTY_ERROR_CODES.INVALID_KEY = "OTHER";
+  void _badVersion;
+
+  // DeputyError code safety
+  // @ts-expect-error arbitrary strings cannot be used as DeputyErrorCode
+  new DeputyError("NOT_A_REAL_CODE", "nope");
+  // @ts-expect-error DeputyError.code must remain readonly
+  err.code = DEPUTY_ERROR_CODES.INVALID_KEY;
+
+  // JWS protected header & strict domain-separation contracts
+  // @ts-expect-error jwk must be forbidden in JwsProtectedHeader
+  const _hJwk: JwsProtectedHeader = { alg: "ES256", typ: JWS_TYPES.BADGE, kid: "k", jwk: {} };
+  // @ts-expect-error jku must be forbidden in JwsProtectedHeader
+  const _hJku: JwsProtectedHeader = { alg: "ES256", typ: JWS_TYPES.BADGE, kid: "k", jku: "https://evil" };
+  // @ts-expect-error alg must allow only ES256
+  const _hAlg: JwsProtectedHeader = { alg: "HS256", typ: JWS_TYPES.BADGE, kid: "k" };
+  // @ts-expect-error typ must be one of JWS_TYPES
+  const _hTyp: JwsProtectedHeader = { alg: "ES256", typ: "JWT", kid: "k" };
+  void [_hJwk, _hJku, _hAlg, _hTyp];
+
+  // @ts-expect-error signJws must reject non-object payloads
+  void signJws("not-an-object", key, { typ: JWS_TYPES.BADGE, kid: "k" });
+  // @ts-expect-error signJws must reject null payload
+  void signJws(null, key, { typ: JWS_TYPES.BADGE, kid: "k" });
+  // @ts-expect-error signJws must reject unknown typ
+  void signJws({ ok: true }, key, { typ: "custom+jws", kid: "k" });
+  // @ts-expect-error signJws must require typ and kid
+  void signJws({ ok: true }, key, {});
+  // @ts-expect-error x5c must be a string array, not a single string
+  void signJws({ ok: true }, key, { typ: JWS_TYPES.BADGE, kid: "k", x5c: "AAAA" });
+
+  // @ts-expect-error verifyJws must require expectedTyp (never optional)
+  void verifyJws(jws, key, {});
+  // @ts-expect-error verifyJws must reject arbitrary expectedTyp strings
+  void verifyJws(jws, key, { expectedTyp: "JWT" });
+
+  // AES-256-GCM mandatory AAD and no caller-supplied IV
+  // @ts-expect-error aesGcmEncrypt requires mandatory aad parameter
+  void aesGcmEncrypt(key, bytes);
+  // @ts-expect-error aesGcmEncrypt must not accept caller-supplied IV argument
+  void aesGcmEncrypt(key, bytes, bytes, bytes);
+  // @ts-expect-error aesGcmDecrypt requires mandatory aad parameter
+  void aesGcmDecrypt(key, { iv: bytes, ciphertext: bytes });
+  // @ts-expect-error EncryptedPayload must preserve strict ArrayBuffer-backed Bytes
+  const _badPayload: EncryptedPayload = { iv: sharedBytes, ciphertext: bytes };
+  void _badPayload;
+
+  // EcPublicJwk minimal shape
+  // @ts-expect-error private parameter 'd' must be forbidden on EcPublicJwk
+  const _privJwk: EcPublicJwk = { kty: "EC", crv: "P-256", x: "x", y: "y", d: "secret" };
+  // @ts-expect-error curve must stay P-256
+  const _badCurve: EcPublicJwk = { kty: "EC", crv: "P-384", x: "x", y: "y" };
+  // @ts-expect-error kty must stay EC
+  const _badKty: EcPublicJwk = { kty: "RSA", crv: "P-256", x: "x", y: "y" };
+  void [_privJwk, _badCurve, _badKty];
+
+  // Key derivation least-privilege literals
+  // @ts-expect-error deriveSealKey usage must be encrypt | decrypt only
+  void deriveSealKey(key, key, bytes, "sign");
+  // @ts-expect-error deriveSessionKeys role must be deputy | station only
+  void deriveSessionKeys({ ownPrivateKey: key, peerPublicKey: key, salt: bytes, role: "sheriff" });
+
+  // Keystore readonly & algorithm literal enforcement
+  // @ts-expect-error KeystoreFile fields must remain readonly
+  ks.role = "deputy";
+  // @ts-expect-error KeystoreFile kdf.alg must stay PBKDF2
+  const _badKdf: KeystoreFile = { ...ks, kdf: { ...ks.kdf, alg: "scrypt" } };
+  // @ts-expect-error KeystoreFile cipher.alg must stay AES-GCM
+  const _badCipher: KeystoreFile = { ...ks, cipher: { ...ks.cipher, alg: "AES-CBC" } };
+  // @ts-expect-error KeystoreFile cipher.keyLength must stay 256
+  const _badLen: KeystoreFile = { ...ks, cipher: { ...ks.cipher, keyLength: 128 } };
+  // @ts-expect-error KeystoreFile cipher.tagLength must stay 128
+  const _badTag: KeystoreFile = { ...ks, cipher: { ...ks.cipher, tagLength: 96 } };
+  void [_badKdf, _badCipher, _badLen, _badTag];
+
+  // PKI LeafRole & KeyPurpose restrictions
+  void issueIdentityCert({
+    caCert: certPem,
+    caPrivateKey: key,
+    subjectPublicKey: key,
+    commonName: "sub-ca",
+    // @ts-expect-error CA role cannot be issued as an end-entity leaf certificate
+    role: "ca",
+    purpose: "sign",
+  });
+  void issueIdentityCert({
+    caCert: certPem,
+    caPrivateKey: key,
+    subjectPublicKey: key,
+    commonName: "bob",
+    role: "deputy",
+    // @ts-expect-error purpose must be sign | enc only
+    purpose: "deriveBits",
+  });
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    // @ts-expect-error verifyCertificate expectedRole must exclude ca
+    expectedRole: "ca",
+  });
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    // @ts-expect-error verifyCertificate expectedPurpose must be sign | enc only
+    expectedPurpose: "encrypt",
+  });
+
+  // Claim schema safety (required anti-substitution / version fields)
+  // @ts-expect-error BadgeClaims requires single aud string
+  const _badBadge: BadgeClaims = {
+    v: 1,
+    jti: "j",
+    iss: "i",
+    sub: "s",
+    actions: ["a"],
+    iat: 1,
+    nbf: 1,
+    exp: 2,
+    max_uses: 1,
+  };
+  const _jwk: EcPublicJwk = { kty: "EC", crv: "P-256", x: "x", y: "y" };
+  // @ts-expect-error PoPTranscriptClaims must bind badge_jti
+  const _badTranscript: PoPTranscriptClaims = {
+    v: 1,
+    nonce: "n",
+    s_eph_pub: _jwk,
+    d_eph_pub: _jwk,
+    station_kid: "st",
+    method: "POST",
+    path: "/submit",
+    body_sha256: "h",
+    iat: 1,
+  };
+  const _badReceipt: UseReceiptClaims = {
+    // @ts-expect-error UseReceiptClaims version must stay literal 1
+    v: 2,
+    seq: 1,
+    prev_hash: null,
+    badge_jti: "j",
+    sheriff_kid: "s",
+    deputy_kid: "d",
+    owner_account_id: "acct",
+    action: "pay",
+    method: "POST",
+    path: "/pay",
+    body_sha256: "h",
+    use_count: 1,
+    iat: 1,
+  };
+  void [_badBadge, _badTranscript, _badReceipt];
+}

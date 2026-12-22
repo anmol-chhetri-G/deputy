@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"packages/*/test/**/*.test.ts\"",
     "test:security": "node --test \"tests/security/**/*.test.ts\"",
-    "test:all": "pnpm typecheck && pnpm test"
+    "test:all": "pnpm typecheck && pnpm test && pnpm test:security"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
