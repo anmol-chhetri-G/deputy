@@ -28,34 +28,43 @@ import {
   bytesToBase64Url,
   computeJwkThumbprint,
   computeSessionSalt,
+  createPopRequest,
   createRootCa,
   decryptKeystore,
+  decryptSessionResponse,
   deriveSealKey,
   deriveSessionKeys,
   ecdsaSign,
   ecdsaVerify,
   encryptKeystore,
+  encryptSessionResponse,
   exportPrivateKeyPkcs8,
   exportPublicKeyJwk,
   exportPublicKeySpki,
   generateAgreementKeyPair,
   generateSigningKeyPair,
   importSigningPublicKeyJwk,
+  issueAuditChallenge,
   issueBadge,
   issueBadgeCrl,
   issueCaCrl,
+  issueChallenge,
   issueIdentityCert,
   peekJwsHeader,
   randomBytes,
   randomNonce,
   sealData,
+  sha256Base64Url,
   signJws,
   unsealData,
   utf8Encode,
+  verifyAndDecryptPopRequest,
+  verifyAuditChallenge,
   verifyBadge,
   verifyBadgeCrl,
   verifyCaCrl,
   verifyCertificate,
+  verifyChallenge,
   verifyJws,
 } from "../../packages/core/src/index.ts";
 import type {
@@ -1131,6 +1140,205 @@ describe("security fail-cases: badges & BCRL", () => {
             now: new Date((nowSec + 3600 + CLOCK_SKEW_SECONDS + 2) * 1000),
           }),
         expect: { code: DEPUTY_ERROR_CODES.BCRL_EXPIRED },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 7: 2-round PoP session MITM, replay & body-hash mismatch matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: 2-round PoP sessions & audit challenges", () => {
+  it("passes positive baseline and blocks MITM, substitution, body swap, and audit-challenge confusion", async (t) => {
+    const f = await createPkiFixture();
+    const mitmEph = await generateAgreementKeyPair();
+    const ch = await issueChallenge({
+      stationPrivateKey: f.stationKeys.privateKey,
+      stationKid: f.station.kid,
+      aud: "station-1",
+      now: BASE_NOW,
+    });
+    const auditCh = await issueAuditChallenge({
+      stationPrivateKey: f.stationKeys.privateKey,
+      stationKid: f.station.kid,
+      now: BASE_NOW,
+    });
+    const verifiedCh = await verifyChallenge({
+      challengeJws: ch.jws,
+      stationPublicKey: f.stationKeys.publicKey,
+      expectedStationKid: f.station.kid,
+      expectedAud: "station-1",
+      now: BASE_NOW,
+    });
+    const pop = await createPopRequest({
+      deputySignPrivateKey: f.deputySignKeys.privateKey,
+      deputySignKid: f.deputySign.kid,
+      verifiedChallenge: verifiedCh,
+      badgeJti: "badge-jti-ok",
+      method: "POST",
+      path: "/payroll/submit",
+      body: utf8Encode('{"ok":true}'),
+      now: BASE_NOW,
+    });
+
+    // Positive baseline
+    const req = await verifyAndDecryptPopRequest({
+      transcriptJws: pop.transcriptJws,
+      encryptedBody: pop.encryptedBody,
+      deputySignPublicKey: f.deputySignKeys.publicKey,
+      expectedDeputyKid: f.deputySign.kid,
+      expectedNonce: ch.nonce,
+      expectedStationKid: f.station.kid,
+      expectedBadgeJti: "badge-jti-ok",
+      expectedMethod: "POST",
+      expectedPath: "/payroll/submit",
+      stationEphemeralPrivateKey: ch.ephemeralPrivateKey,
+      stationEphemeralPublicKey: ch.ephemeralPublicKey,
+      now: BASE_NOW,
+    });
+    assert.equal(req.bodySha256, pop.bodySha256);
+
+    // Craft a transcript whose signed body_sha256 disagrees with the encrypted plaintext
+    const swappedBody = utf8Encode('{"ok":false}');
+    const forgedHash = await sha256Base64Url(utf8Encode('{"ok":true}'));
+    const depEph2 = await generateAgreementKeyPair();
+    const badHashTranscript = await signJws(
+      {
+        v: DEPUTY_PROTOCOL_VERSION,
+        nonce: ch.nonce,
+        s_eph_pub: await exportPublicKeyJwk(ch.ephemeralPublicKey),
+        d_eph_pub: await exportPublicKeyJwk(depEph2.publicKey),
+        station_kid: f.station.kid,
+        badge_jti: "badge-jti-ok",
+        method: "POST",
+        path: "/payroll/submit",
+        body_sha256: forgedHash,
+        iat: Math.floor(BASE_NOW.getTime() / 1000),
+      },
+      f.deputySignKeys.privateKey,
+      { typ: JWS_TYPES.TRANSCRIPT, kid: f.deputySign.kid },
+    );
+    const badSalt = await computeSessionSalt({
+      nonce: ch.nonce,
+      stationEphemeralPub: ch.ephemeralPublicKey,
+      deputyEphemeralPub: depEph2.publicKey,
+    });
+    const { reqKey: badReqKey } = await deriveSessionKeys({
+      ownPrivateKey: depEph2.privateKey,
+      peerPublicKey: ch.ephemeralPublicKey,
+      salt: badSalt,
+      role: "deputy",
+    });
+    const badHashCt = await aesGcmEncrypt(
+      badReqKey,
+      swappedBody,
+      utf8Encode(badHashTranscript),
+    );
+
+    const encRes = await encryptSessionResponse(
+      req.resKey,
+      utf8Encode("reply"),
+      pop.transcriptJws,
+    );
+
+    const baseVerify = {
+      transcriptJws: pop.transcriptJws,
+      encryptedBody: pop.encryptedBody,
+      deputySignPublicKey: f.deputySignKeys.publicKey,
+      expectedDeputyKid: f.deputySign.kid,
+      expectedNonce: ch.nonce,
+      expectedStationKid: f.station.kid,
+      expectedBadgeJti: "badge-jti-ok",
+      expectedMethod: "POST",
+      expectedPath: "/payroll/submit",
+      stationEphemeralPrivateKey: ch.ephemeralPrivateKey,
+      stationEphemeralPublicKey: ch.ephemeralPublicKey,
+      now: BASE_NOW,
+    };
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "audit challenge replayed as PoP challenge rejected",
+        run: () =>
+          verifyChallenge({
+            challengeJws: auditCh.jws,
+            stationPublicKey: f.stationKeys.publicKey,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_TYP },
+      },
+      {
+        name: "PoP challenge replayed as audit challenge rejected",
+        run: () =>
+          verifyAuditChallenge({
+            challengeJws: ch.jws,
+            stationPublicKey: f.stationKeys.publicKey,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_TYP },
+      },
+      {
+        name: "MITM swapping Station ephemeral key rejected",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            stationEphemeralPrivateKey: mitmEph.privateKey,
+            stationEphemeralPublicKey: mitmEph.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_TRANSCRIPT },
+      },
+      {
+        name: "Badge substitution replay (different badge_jti) rejected",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            expectedBadgeJti: "badge-jti-other",
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_TRANSCRIPT },
+      },
+      {
+        name: "HTTP method/path retargeting rejected",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            expectedPath: "/payroll/delete",
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_TRANSCRIPT },
+      },
+      {
+        name: "mismatched plaintext body_sha256 rejected after decrypt",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            transcriptJws: badHashTranscript,
+            encryptedBody: badHashCt,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BODY_HASH_MISMATCH },
+      },
+      {
+        name: "tampered request ciphertext throws opaque DECRYPT_FAILED",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            encryptedBody: {
+              iv: pop.encryptedBody.iv,
+              ciphertext: base64UrlToBytes(
+                flipByteB64Url(bytesToBase64Url(pop.encryptedBody.ciphertext), true),
+              ),
+            },
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "response decryption with wrong transcript AAD throws opaque DECRYPT_FAILED",
+        run: () =>
+          decryptSessionResponse(pop.resKey, encRes, badHashTranscript),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
       },
     ];
 

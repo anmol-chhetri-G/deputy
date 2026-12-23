@@ -23,6 +23,7 @@ import {
   issueIdentityCert,
   sealData,
   signJws,
+  verifyAndDecryptPopRequest,
   verifyBadge,
   verifyCertificate,
   verifyJws,
@@ -221,4 +222,8 @@ export function _verifyNegativeTypeContracts(
   // Badge verification requires explicit aud and action
   // @ts-expect-error verifyBadge requires expectedAud and requiredAction
   void verifyBadge({ badgeJws: jws, sheriffPublicKey: key });
+
+  // PoP transcript verification requires explicit request & badge bindings
+  // @ts-expect-error verifyAndDecryptPopRequest requires nonce, station, badge, method, path, and ephemeral keys
+  void verifyAndDecryptPopRequest({ transcriptJws: jws, deputySignPublicKey: key });
 }
