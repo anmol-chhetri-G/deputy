@@ -164,10 +164,10 @@ The repository is structured as a `pnpm` monorepo running TypeScript directly vi
 - [x] Encrypted `.key.json` keystore (`keystore.ts`)
 - [x] Offline Registry CA, role-minimal X.509 certificates, `ca.crl`, and key rotation (`pki.ts`)
 - [x] Badges, hybrid `.seal` / file encryption, 2-round PoP sessions, Badge CRL, Use Log, and detached document signing
-- [ ] Dedicated security test suite covering artifact tampering, impersonation, revocation, replay, MITM, and quota-burn DoS
+- [x] Dedicated security test suite covering artifact tampering, impersonation, revocation, replay, MITM, and quota-burn DoS
 
 ### Tier 2: Reference Station & CLI (`packages/station-sdk`, `apps/*`)
-- [ ] `@deputy/station-sdk`: 3-phase fail-closed Express middleware, bounded RAM challenge map, `node:sqlite` WAL store
+- [x] `@deputy/station-sdk`: 3-phase fail-closed Express middleware, bounded RAM challenge map, `node:sqlite` WAL store
 - [ ] `apps/demo-station`: Reference endpoints (Payroll, Healthcare Labs, Legal Document Verification)
 - [ ] `apps/cli`: Unified `deputy` CLI for CA, Sheriff, Deputy, key rotation, document signing, and receipt auditing
 

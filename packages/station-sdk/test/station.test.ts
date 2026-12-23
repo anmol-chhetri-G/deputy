@@ -1,0 +1,567 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import express from "express";
+import type { AddressInfo } from "node:net";
+import {
+  DEPUTY_PROTOCOL_VERSION,
+  JWS_TYPES,
+  base64ToBytes,
+  bytesToBase64,
+  bytesToBase64Url,
+  createPopRequest,
+  createRootCa,
+  decryptSessionResponse,
+  generateSigningKeyPair,
+  issueBadge,
+  issueBadgeCrl,
+  issueCaCrl,
+  issueIdentityCert,
+  peekJwsHeader,
+  sha256Base64Url,
+  signJws,
+  utf8Decode,
+  utf8Encode,
+  verifyCertificate,
+  verifyChallenge,
+  verifyReceiptChain,
+} from "@deputy/core";
+import { StationStore, createStation } from "../src/index.ts";
+
+async function setupStationHarness(options?: {
+  readonly maxChallenges?: number;
+  readonly ttlMs?: number;
+}) {
+  let currentNow = new Date("2026-12-23T05:00:00Z");
+  const caKeys = await generateSigningKeyPair();
+  const sheriffKeys = await generateSigningKeyPair();
+  const unenrolledSheriffKeys = await generateSigningKeyPair();
+  const deputyKeys = await generateSigningKeyPair();
+  const stationKeys = await generateSigningKeyPair();
+
+  const ca = await createRootCa({ commonName: "Root CA", keyPair: caKeys, now: currentNow });
+  const sheriff = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: sheriffKeys.publicKey,
+    commonName: "alice",
+    role: "sheriff",
+    purpose: "sign",
+    now: currentNow,
+  });
+  const unenrolled = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: unenrolledSheriffKeys.publicKey,
+    commonName: "mallory",
+    role: "sheriff",
+    purpose: "sign",
+    now: currentNow,
+  });
+  const deputy = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: deputyKeys.publicKey,
+    commonName: "bob",
+    role: "deputy",
+    purpose: "sign",
+    now: currentNow,
+  });
+  const stationCert = await issueIdentityCert({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    subjectPublicKey: stationKeys.publicKey,
+    commonName: "payroll.station.local",
+    role: "station",
+    purpose: "sign",
+    now: currentNow,
+  });
+
+  const caCrl1 = await issueCaCrl({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    crlNumber: 1,
+    validDays: 7,
+    now: currentNow,
+  });
+  const caCrl2 = await issueCaCrl({
+    caCert: ca.cert,
+    caPrivateKey: caKeys.privateKey,
+    crlNumber: 2,
+    previousCrl: caCrl1.crl,
+    validDays: 7,
+    now: currentNow,
+  });
+  const bcrl1 = await issueBadgeCrl({
+    sheriffPrivateKey: sheriffKeys.privateKey,
+    sheriffKid: sheriff.kid,
+    version: 1,
+    validSeconds: 3600,
+    now: currentNow,
+  });
+
+  let activeCaCrlPem: string | undefined = caCrl2.pem;
+  const activeBcrls = new Map<string, string>([[sheriff.kid, bcrl1.jws]]);
+
+  const store = new StationStore(":memory:");
+  store.enrollSheriff({
+    sheriffKid: sheriff.kid,
+    ownerAccountId: "acct-alice",
+    certPem: sheriff.pem,
+    now: currentNow,
+  });
+
+  const station = createStation({
+    stationAud: "payroll.station.local",
+    stationKid: stationCert.kid,
+    stationPrivateKey: stationKeys.privateKey,
+    stationCertRawDer: new Uint8Array(stationCert.cert.rawData),
+    rootCertPem: ca.pem,
+    pinnedRootFingerprint: ca.fingerprint,
+    store,
+    getCaCrlPem: () => activeCaCrlPem,
+    getBadgeCrlJws: (kid) => activeBcrls.get(kid),
+    challengeCacheOptions: {
+      maxEntries: options?.maxChallenges ?? 100,
+      ttlMs: options?.ttlMs ?? 60_000,
+    },
+    now: () => currentNow,
+  });
+
+  const app = express();
+  app.use("/deputy", station.router);
+  app.post(
+    "/payroll/submit",
+    station.protect("payroll:submit", (ctx) => ({
+      accepted: true,
+      owner: ctx.ownerAccountId,
+      useCount: ctx.useCount,
+      body: JSON.parse(utf8Decode(ctx.plaintext)),
+    })),
+  );
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const fetchChallenge = async () => {
+    const res = await fetch(`${baseUrl}/deputy/challenge`, { method: "POST" });
+    const data = (await res.json()) as {
+      challengeJws: string;
+      nonce: string;
+      error?: string;
+    };
+    return { status: res.status, data };
+  };
+
+  const buildRequest = async (opts: {
+    badgeJws: string;
+    challengeJws: string;
+    nonce: string;
+    method?: string;
+    path?: string;
+    body?: Uint8Array;
+    deputyPrivateKey?: CryptoKey;
+    deputyCertDerB64?: string;
+  }) => {
+    const hdr = peekJwsHeader(opts.challengeJws);
+    const stCert = await verifyCertificate({
+      cert: base64ToBytes(hdr.x5c![0]!),
+      rootCert: ca.pem,
+      expectedRootFingerprint: ca.fingerprint,
+      expectedRole: "station",
+      expectedPurpose: "sign",
+      now: currentNow,
+    });
+    const verifiedCh = await verifyChallenge({
+      challengeJws: opts.challengeJws,
+      stationPublicKey: stCert.publicKey,
+      expectedStationKid: stCert.kid,
+      expectedAud: "payroll.station.local",
+      now: currentNow,
+    });
+    const badgeHdr = peekJwsHeader(opts.badgeJws);
+    const badgePayloadB64 = opts.badgeJws.split(".")[1]!;
+    const badgeJti = (
+      JSON.parse(utf8Decode(base64ToBytes(badgePayloadB64.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(badgePayloadB64.length / 4) * 4, "=")))) as {
+        jti: string;
+      }
+    ).jti;
+    void badgeHdr;
+
+    const pop = await createPopRequest({
+      deputySignPrivateKey: opts.deputyPrivateKey ?? deputyKeys.privateKey,
+      deputySignKid: deputy.kid,
+      verifiedChallenge: verifiedCh,
+      badgeJti,
+      method: opts.method ?? "POST",
+      path: opts.path ?? "/payroll/submit",
+      body: opts.body ?? utf8Encode('{"amount":100}'),
+      now: currentNow,
+      x5c: [opts.deputyCertDerB64 ?? bytesToBase64(new Uint8Array(deputy.cert.rawData))],
+    });
+    return {
+      pop,
+      payload: {
+        nonce: opts.nonce,
+        badgeJws: opts.badgeJws,
+        transcriptJws: pop.transcriptJws,
+        encryptedBody: {
+          iv: bytesToBase64Url(pop.encryptedBody.iv),
+          ciphertext: bytesToBase64Url(pop.encryptedBody.ciphertext),
+        },
+      },
+    };
+  };
+
+  const close = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => {
+        store.close();
+        resolve();
+      });
+    });
+
+  return {
+    baseUrl,
+    store,
+    station,
+    ca,
+    caKeys,
+    caCrl1,
+    caCrl2,
+    bcrl1,
+    sheriff,
+    sheriffKeys,
+    unenrolled,
+    unenrolledSheriffKeys,
+    deputy,
+    deputyKeys,
+    stationCert,
+    setNow: (d: Date) => {
+      currentNow = d;
+    },
+    getNow: () => currentNow,
+    setCaCrlPem: (pem: string | undefined) => {
+      activeCaCrlPem = pem;
+    },
+    setBcrl: (kid: string, jws: string | undefined) => {
+      if (jws === undefined) activeBcrls.delete(kid);
+      else activeBcrls.set(kid, jws);
+    },
+    fetchChallenge,
+    buildRequest,
+    close,
+  };
+}
+
+describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
+  it("handles end-to-end encrypted PoP request, reply, receipt chaining, and authenticated audit pull", async () => {
+    const h = await setupStationHarness();
+    try {
+      const nowSec = Math.floor(h.getNow().getTime() / 1000);
+      const badge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 2,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+
+      const ch = await h.fetchChallenge();
+      assert.equal(ch.status, 200);
+      const req = await h.buildRequest({
+        badgeJws: badge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+
+      const res = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(req.payload),
+      });
+      assert.equal(res.status, 200);
+      const resJson = (await res.json()) as {
+        encryptedResponse: { iv: string; ciphertext: string };
+        receiptJws: string;
+      };
+      const plainRes = await decryptSessionResponse(
+        req.pop.resKey,
+        {
+          iv: base64ToBytes(resJson.encryptedResponse.iv.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(resJson.encryptedResponse.iv.length / 4) * 4, "=")),
+          ciphertext: base64ToBytes(resJson.encryptedResponse.ciphertext.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(resJson.encryptedResponse.ciphertext.length / 4) * 4, "=")),
+        },
+        req.pop.transcriptJws,
+      );
+      const parsedRes = JSON.parse(utf8Decode(plainRes)) as {
+        accepted: boolean;
+        owner: string;
+        useCount: number;
+        body: { amount: number };
+      };
+      assert.deepEqual(parsedRes, {
+        accepted: true,
+        owner: "acct-alice",
+        useCount: 1,
+        body: { amount: 100 },
+      });
+
+      // Replay exact same request -> 401 and 0 extra uses burned
+      const replayRes = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(req.payload),
+      });
+      assert.equal(replayRes.status, 401);
+      assert.equal(h.store.getBadgeUseCount(badge.claims.jti), 1);
+      assert.equal(h.store.getReceiptHead().seq, 1);
+
+      // Authenticated Sheriff audit pull
+      const auditChRes = await fetch(`${h.baseUrl}/deputy/audit/challenge`, {
+        method: "POST",
+      });
+      assert.equal(auditChRes.status, 200);
+      const auditCh = (await auditChRes.json()) as { nonce: string };
+      const bodyHash = await sha256Base64Url(
+        utf8Encode(JSON.stringify({ nonce: auditCh.nonce, afterSeq: 0 })),
+      );
+      const proofJws = await signJws(
+        {
+          v: DEPUTY_PROTOCOL_VERSION,
+          action: "audit:pull",
+          nonce: auditCh.nonce,
+          station_kid: h.stationCert.kid,
+          method: "POST",
+          path: "/deputy/audit/receipts",
+          body_sha256: bodyHash,
+          iat: nowSec,
+        },
+        h.sheriffKeys.privateKey,
+        {
+          typ: JWS_TYPES.TRANSCRIPT,
+          kid: h.sheriff.kid,
+          x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+        },
+      );
+      const auditRes = await fetch(`${h.baseUrl}/deputy/audit/receipts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nonce: auditCh.nonce, proofJws, afterSeq: 0 }),
+      });
+      assert.equal(auditRes.status, 200);
+      const auditJson = (await auditRes.json()) as {
+        receipts: string[];
+        headSeq: number;
+        headHash: string;
+      };
+      const verifiedChain = await verifyReceiptChain({
+        receiptJwsList: auditJson.receipts,
+        stationPublicKey: (
+          await verifyCertificate({
+            cert: h.stationCert.pem,
+            rootCert: h.ca.pem,
+            expectedRootFingerprint: h.ca.fingerprint,
+            now: h.getNow(),
+          })
+        ).publicKey,
+        expectedStationKid: h.stationCert.kid,
+        expectedSheriffKid: h.sheriff.kid,
+        pinnedHead: { seq: auditJson.headSeq, hash: auditJson.headHash },
+      });
+      assert.equal(verifiedChain.headSeq, 1);
+
+      // Audit challenge replay fails closed
+      const auditReplay = await fetch(`${h.baseUrl}/deputy/audit/receipts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nonce: auditCh.nonce, proofJws, afterSeq: 0 }),
+      });
+      assert.equal(auditReplay.status, 401);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("burns 0 uses and writes 0 DB rows on Phase 1/2 failures, unenrolled Sheriff, and CRL rollback", async () => {
+    const h = await setupStationHarness();
+    try {
+      const nowSec = Math.floor(h.getNow().getTime() / 1000);
+      const goodBadge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+      const wrongActionBadge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["labs:read"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+      const unenrolledBadge = await issueBadge({
+        sheriffPrivateKey: h.unenrolledSheriffKeys.privateKey,
+        sheriffKid: h.unenrolled.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.unenrolled.cert.rawData))],
+      });
+
+      const ch = await h.fetchChallenge();
+      // Tampered ciphertext (Phase 2 failure)
+      const tamperedReq = await h.buildRequest({
+        badgeJws: goodBadge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+      tamperedReq.payload.encryptedBody.ciphertext = bytesToBase64Url(
+        new Uint8Array(32),
+      );
+      const r1 = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(tamperedReq.payload),
+      });
+      assert.equal(r1.status, 401);
+
+      // Wrong action (Phase 1 -> 403)
+      const wrongActionReq = await h.buildRequest({
+        badgeJws: wrongActionBadge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+      const r2 = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(wrongActionReq.payload),
+      });
+      assert.equal(r2.status, 403);
+
+      // Unenrolled certified Sheriff (Phase 1 -> 403)
+      const unenrolledReq = await h.buildRequest({
+        badgeJws: unenrolledBadge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+      const r3 = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(unenrolledReq.payload),
+      });
+      assert.equal(r3.status, 403);
+
+      // Zero uses burned, zero receipts written, AND original challenge nonce is still usable!
+      assert.equal(h.store.getBadgeUseCount(goodBadge.claims.jti), 0);
+      assert.equal(h.store.getReceiptHead().seq, 0);
+
+      const goodReq = await h.buildRequest({
+        badgeJws: goodBadge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+      const rOk = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(goodReq.payload),
+      });
+      assert.equal(rOk.status, 200);
+      assert.equal(h.store.getCrlWatermark("ca"), 2);
+      assert.equal(h.store.getCrlWatermark(`bcrl:${h.sheriff.kid}`), 1);
+
+      // Downgrading ca.crl below persisted watermark fails closed with 403
+      h.setCaCrlPem(h.caCrl1.pem);
+      const ch2 = await h.fetchChallenge();
+      const rollbackReq = await h.buildRequest({
+        badgeJws: goodBadge.jws,
+        challengeJws: ch2.data.challengeJws,
+        nonce: ch2.data.nonce,
+      });
+      const rRollback = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(rollbackReq.payload),
+      });
+      assert.equal(rRollback.status, 403);
+      assert.equal(h.store.getReceiptHead().seq, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("enforces atomic max_uses=1 under concurrent requests and caps challenge cache without evicting live sessions", async () => {
+    const h = await setupStationHarness({ maxChallenges: 3, ttlMs: 10_000 });
+    try {
+      const nowSec = Math.floor(h.getNow().getTime() / 1000);
+      const badge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+
+      // Fill RAM challenge cache to cap (3); 4th returns 429 without evicting live ones
+      const c1 = await h.fetchChallenge();
+      const c2 = await h.fetchChallenge();
+      const c3 = await h.fetchChallenge();
+      const c4 = await h.fetchChallenge();
+      assert.equal(c1.status, 200);
+      assert.equal(c2.status, 200);
+      assert.equal(c3.status, 200);
+      assert.equal(c4.status, 429);
+
+      // Fire all 3 concurrently against max_uses = 1 -> strictly 1 succeeds, 2 fail 403
+      const reqs = await Promise.all(
+        [c1, c2, c3].map((c) =>
+          h.buildRequest({
+            badgeJws: badge.jws,
+            challengeJws: c.data.challengeJws,
+            nonce: c.data.nonce,
+          }),
+        ),
+      );
+      const responses = await Promise.all(
+        reqs.map((r) =>
+          fetch(`${h.baseUrl}/payroll/submit`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(r.payload),
+          }),
+        ),
+      );
+      const statuses = responses.map((r) => r.status).sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 403, 403]);
+      assert.equal(h.store.getBadgeUseCount(badge.claims.jti), 1);
+      assert.equal(h.store.getReceiptHead().seq, 1);
+
+      // After TTL passes, expired entries prune cleanly and new challenges succeed
+      h.setNow(new Date(h.getNow().getTime() + 11_000));
+      const cAfterExpiry = await h.fetchChallenge();
+      assert.equal(cAfterExpiry.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+});
