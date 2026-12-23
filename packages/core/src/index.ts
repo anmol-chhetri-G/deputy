@@ -12,3 +12,5 @@ export type {
 export * from "./keystore.ts";
 export * from "./pki.ts";
 export * from "./seal.ts";
+export * from "./bcrl.ts";
+export * from "./badge.ts";

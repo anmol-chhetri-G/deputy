@@ -41,6 +41,8 @@ import {
   generateAgreementKeyPair,
   generateSigningKeyPair,
   importSigningPublicKeyJwk,
+  issueBadge,
+  issueBadgeCrl,
   issueCaCrl,
   issueIdentityCert,
   peekJwsHeader,
@@ -50,6 +52,8 @@ import {
   signJws,
   unsealData,
   utf8Encode,
+  verifyBadge,
+  verifyBadgeCrl,
   verifyCaCrl,
   verifyCertificate,
   verifyJws,
@@ -947,6 +951,186 @@ describe("security fail-cases: hybrid .seal envelopes", () => {
             recipientPublicKey: f.deputyEncKeys.publicKey,
           }),
         expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 6: Badge scope escalation, impersonation & BCRL revocation matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: badges & BCRL", () => {
+  it("passes positive baseline and blocks scope, aud, sub, iss, and BCRL attacks", async (t) => {
+    const f = await createPkiFixture();
+    const nowSec = Math.floor(BASE_NOW.getTime() / 1000);
+    const badge = await issueBadge({
+      sheriffPrivateKey: f.sheriffKeys.privateKey,
+      sheriffKid: f.sheriff.kid,
+      deputySignKid: f.deputySign.kid,
+      aud: "station-1",
+      actions: ["payroll:submit"],
+      maxUses: 1,
+      exp: nowSec + 3600,
+      now: BASE_NOW,
+    });
+    const bcrl1 = await issueBadgeCrl({
+      sheriffPrivateKey: f.sheriffKeys.privateKey,
+      sheriffKid: f.sheriff.kid,
+      version: 1,
+      validSeconds: 3600,
+      now: BASE_NOW,
+    });
+    const verifiedBcrl1 = await verifyBadgeCrl({
+      bcrlJws: bcrl1.jws,
+      sheriffPublicKey: f.sheriffKeys.publicKey,
+      minVersion: 1,
+      now: BASE_NOW,
+    });
+    const bcrl2 = await issueBadgeCrl({
+      sheriffPrivateKey: f.sheriffKeys.privateKey,
+      sheriffKid: f.sheriff.kid,
+      version: 2,
+      previousBcrl: verifiedBcrl1,
+      entries: [{ jti: badge.claims.jti, revoked_at: nowSec, reason: "compromised" }],
+      validSeconds: 3600,
+      now: BASE_NOW,
+    });
+    const verifiedBcrl2 = await verifyBadgeCrl({
+      bcrlJws: bcrl2.jws,
+      sheriffPublicKey: f.sheriffKeys.publicKey,
+      minVersion: 2,
+      now: BASE_NOW,
+    });
+    const attackerBcrl = await verifyBadgeCrl({
+      bcrlJws: (
+        await issueBadgeCrl({
+          sheriffPrivateKey: f.attackerKeys.privateKey,
+          sheriffKid: f.attacker.kid,
+          version: 9,
+          now: BASE_NOW,
+        })
+      ).jws,
+      sheriffPublicKey: f.attackerKeys.publicKey,
+      now: BASE_NOW,
+    });
+
+    // Positive control
+    const ok = await verifyBadge({
+      badgeJws: badge.jws,
+      sheriffPublicKey: f.sheriffKeys.publicKey,
+      expectedSheriffKid: f.sheriff.kid,
+      expectedDeputyKid: f.deputySign.kid,
+      expectedAud: "station-1",
+      requiredAction: "payroll:submit",
+      verifiedBcrl: verifiedBcrl1,
+      now: BASE_NOW,
+    });
+    assert.equal(ok.claims.jti, badge.claims.jti);
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "attacker presenting Deputy's badge (sub mismatch) rejected",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.attacker.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.KID_MISMATCH },
+      },
+      {
+        name: "badge replayed against wrong Station aud rejected",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedAud: "station-2",
+            requiredAction: "payroll:submit",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BADGE_AUD_MISMATCH },
+      },
+      {
+        name: "badge scope escalation to unlisted action rejected",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedAud: "station-1",
+            requiredAction: "payroll:delete",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BADGE_ACTION_DENIED },
+      },
+      {
+        name: "wildcard action issuance rejected",
+        run: () =>
+          issueBadge({
+            sheriffPrivateKey: f.sheriffKeys.privateKey,
+            sheriffKid: f.sheriff.kid,
+            deputySignKid: f.deputySign.kid,
+            aud: "station-1",
+            actions: ["payroll:*"],
+            maxUses: 1,
+            exp: nowSec + 3600,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BADGE },
+      },
+      {
+        name: "revoked badge rejected via sheriff-badges.crl.jws",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: verifiedBcrl2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BADGE_REVOKED },
+      },
+      {
+        name: "wrong-Sheriff BCRL rejected when checking revocation",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: attackerBcrl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "rolled-back BCRL version below watermark rejected",
+        run: () =>
+          verifyBadgeCrl({
+            bcrlJws: bcrl1.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            minVersion: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BCRL_ROLLBACK },
+      },
+      {
+        name: "expired BCRL past skew window rejected",
+        run: () =>
+          verifyBadgeCrl({
+            bcrlJws: bcrl2.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            now: new Date((nowSec + 3600 + CLOCK_SKEW_SECONDS + 2) * 1000),
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BCRL_EXPIRED },
       },
     ];
 

@@ -23,6 +23,7 @@ import {
   issueIdentityCert,
   sealData,
   signJws,
+  verifyBadge,
   verifyCertificate,
   verifyJws,
 } from "../../packages/core/src/index.ts";
@@ -216,4 +217,8 @@ export function _verifyNegativeTypeContracts(
   // Sealed envelope kind restrictions
   // @ts-expect-error sealData kind must be badge | file only
   void sealData({ plaintext: bytes, kind: "receipt", recipientPublicKey: key });
+
+  // Badge verification requires explicit aud and action
+  // @ts-expect-error verifyBadge requires expectedAud and requiredAction
+  void verifyBadge({ badgeJws: jws, sheriffPublicKey: key });
 }
