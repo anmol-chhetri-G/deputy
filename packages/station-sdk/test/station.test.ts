@@ -319,7 +319,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       });
       assert.equal(replayRes.status, 401);
       assert.equal(h.store.getBadgeUseCount(badge.claims.jti), 1);
-      assert.equal(h.store.getReceiptHead().seq, 1);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
 
       // Authenticated Sheriff audit pull
       const auditChRes = await fetch(`${h.baseUrl}/deputy/audit/challenge`, {
@@ -470,7 +470,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
 
       // Zero uses burned, zero receipts written, AND original challenge nonce is still usable!
       assert.equal(h.store.getBadgeUseCount(goodBadge.claims.jti), 0);
-      assert.equal(h.store.getReceiptHead().seq, 0);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 0);
 
       const goodReq = await h.buildRequest({
         badgeJws: goodBadge.jws,
@@ -500,7 +500,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
         body: JSON.stringify(rollbackReq.payload),
       });
       assert.equal(rRollback.status, 403);
-      assert.equal(h.store.getReceiptHead().seq, 1);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
     } finally {
       await h.close();
     }
@@ -554,12 +554,228 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       const statuses = responses.map((r) => r.status).sort((a, b) => a - b);
       assert.deepEqual(statuses, [200, 403, 403]);
       assert.equal(h.store.getBadgeUseCount(badge.claims.jti), 1);
-      assert.equal(h.store.getReceiptHead().seq, 1);
+      assert.equal(h.store.getBadgeUseCount(badge.claims.jti), 1);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
 
       // After TTL passes, expired entries prune cleanly and new challenges succeed
       h.setNow(new Date(h.getNow().getTime() + 11_000));
       const cAfterExpiry = await h.fetchChallenge();
       assert.equal(cAfterExpiry.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("isolates receipt hash chains and audit pulls per Sheriff", async () => {
+    const h = await setupStationHarness();
+    try {
+      const now = h.getNow();
+      const nowSec = Math.floor(now.getTime() / 1000);
+      const bobKeys = await generateSigningKeyPair();
+      const carolKeys = await generateSigningKeyPair();
+      const bob = await issueIdentityCert({
+        caCert: h.ca.cert,
+        caPrivateKey: h.caKeys.privateKey,
+        subjectPublicKey: bobKeys.publicKey,
+        commonName: "bob-sheriff",
+        role: "sheriff",
+        purpose: "sign",
+        now,
+      });
+      const carol = await issueIdentityCert({
+        caCert: h.ca.cert,
+        caPrivateKey: h.caKeys.privateKey,
+        subjectPublicKey: carolKeys.publicKey,
+        commonName: "carol-sheriff",
+        role: "sheriff",
+        purpose: "sign",
+        now,
+      });
+      h.store.enrollSheriff({
+        sheriffKid: bob.kid,
+        ownerAccountId: "acct-bob",
+        certPem: bob.pem,
+        now,
+      });
+      h.store.enrollSheriff({
+        sheriffKid: carol.kid,
+        ownerAccountId: "acct-carol",
+        certPem: carol.pem,
+        now,
+      });
+      const bobBcrl = await issueBadgeCrl({
+        sheriffPrivateKey: bobKeys.privateKey,
+        sheriffKid: bob.kid,
+        version: 1,
+        validSeconds: 3600,
+        now,
+      });
+      const carolBcrl = await issueBadgeCrl({
+        sheriffPrivateKey: carolKeys.privateKey,
+        sheriffKid: carol.kid,
+        version: 1,
+        validSeconds: 3600,
+        now,
+      });
+      h.setBcrl(bob.kid, bobBcrl.jws);
+      h.setBcrl(carol.kid, carolBcrl.jws);
+
+      const aliceBadge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 3,
+        exp: nowSec + 3600,
+        now,
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+      const bobBadge = await issueBadge({
+        sheriffPrivateKey: bobKeys.privateKey,
+        sheriffKid: bob.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 2,
+        exp: nowSec + 3600,
+        now,
+        x5c: [bytesToBase64(new Uint8Array(bob.cert.rawData))],
+      });
+
+      const submitOnce = async (badgeJws: string, amount: number) => {
+        const ch = await h.fetchChallenge();
+        assert.equal(ch.status, 200);
+        const req = await h.buildRequest({
+          badgeJws,
+          challengeJws: ch.data.challengeJws,
+          nonce: ch.data.nonce,
+          body: utf8Encode(JSON.stringify({ amount })),
+        });
+        const res = await fetch(`${h.baseUrl}/payroll/submit`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(req.payload),
+        });
+        assert.equal(res.status, 200);
+      };
+
+      const pullAudit = async (
+        cert: typeof h.sheriff,
+        privateKey: CryptoKey,
+        afterSeq: number,
+      ) => {
+        const chRes = await fetch(`${h.baseUrl}/deputy/audit/challenge`, {
+          method: "POST",
+        });
+        assert.equal(chRes.status, 200);
+        const ch = (await chRes.json()) as { nonce: string };
+        const bodyHash = await sha256Base64Url(
+          utf8Encode(JSON.stringify({ nonce: ch.nonce, afterSeq })),
+        );
+        const proofJws = await signJws(
+          {
+            v: DEPUTY_PROTOCOL_VERSION,
+            action: "audit:pull",
+            nonce: ch.nonce,
+            station_kid: h.stationCert.kid,
+            method: "POST",
+            path: "/deputy/audit/receipts",
+            body_sha256: bodyHash,
+            iat: nowSec,
+          },
+          privateKey,
+          {
+            typ: JWS_TYPES.TRANSCRIPT,
+            kid: cert.kid,
+            x5c: [bytesToBase64(new Uint8Array(cert.cert.rawData))],
+          },
+        );
+        const res = await fetch(`${h.baseUrl}/deputy/audit/receipts`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ nonce: ch.nonce, proofJws, afterSeq }),
+        });
+        assert.equal(res.status, 200);
+        return (await res.json()) as {
+          receipts: string[];
+          headSeq: number;
+          headHash: string | null;
+        };
+      };
+
+      // Interleave Alice (2 uses) and Bob (1 use); each starts at seq=1, prev_hash=null
+      await submitOnce(aliceBadge.jws, 100);
+      await submitOnce(bobBadge.jws, 200);
+      await submitOnce(aliceBadge.jws, 300);
+
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 2);
+      assert.equal(h.store.getReceiptHead(bob.kid).seq, 1);
+      assert.equal(h.store.getReceiptHead(carol.kid).seq, 0);
+
+      const stationPubKey = (
+        await verifyCertificate({
+          cert: h.stationCert.pem,
+          rootCert: h.ca.pem,
+          expectedRootFingerprint: h.ca.fingerprint,
+          now,
+        })
+      ).publicKey;
+
+      const aliceFull = await pullAudit(h.sheriff, h.sheriffKeys.privateKey, 0);
+      assert.equal(aliceFull.headSeq, 2);
+      assert.ok(aliceFull.headHash);
+      const aliceChain = await verifyReceiptChain({
+        receiptJwsList: aliceFull.receipts,
+        stationPublicKey: stationPubKey,
+        expectedStationKid: h.stationCert.kid,
+        expectedSheriffKid: h.sheriff.kid,
+        pinnedHead: { seq: aliceFull.headSeq, hash: aliceFull.headHash },
+      });
+      assert.deepEqual(
+        aliceChain.receipts.map((r) => ({
+          seq: r.claims.seq,
+          owner: r.claims.owner_account_id,
+        })),
+        [
+          { seq: 1, owner: "acct-alice" },
+          { seq: 2, owner: "acct-alice" },
+        ],
+      );
+
+      // Incremental pull (afterSeq=1) returns only Alice's seq=2 receipt
+      const aliceDelta = await pullAudit(h.sheriff, h.sheriffKeys.privateKey, 1);
+      assert.equal(aliceDelta.headSeq, 2);
+      assert.equal(aliceDelta.receipts.length, 1);
+      const aliceDeltaChain = await verifyReceiptChain({
+        receiptJwsList: aliceDelta.receipts,
+        stationPublicKey: stationPubKey,
+        expectedStationKid: h.stationCert.kid,
+        expectedSheriffKid: h.sheriff.kid,
+        startAfter: { seq: 1, hash: aliceChain.receipts[0]!.hash },
+        pinnedHead: { seq: aliceDelta.headSeq, hash: aliceDelta.headHash! },
+      });
+      assert.equal(aliceDeltaChain.receipts[0]!.claims.seq, 2);
+
+      // Bob receives strictly his own genesis chain (zero Alice receipts leaked)
+      const bobFull = await pullAudit(bob, bobKeys.privateKey, 0);
+      assert.equal(bobFull.headSeq, 1);
+      assert.ok(bobFull.headHash);
+      const bobChain = await verifyReceiptChain({
+        receiptJwsList: bobFull.receipts,
+        stationPublicKey: stationPubKey,
+        expectedStationKid: h.stationCert.kid,
+        expectedSheriffKid: bob.kid,
+        pinnedHead: { seq: bobFull.headSeq, hash: bobFull.headHash },
+      });
+      assert.equal(bobChain.receipts.length, 1);
+      assert.equal(bobChain.receipts[0]!.claims.seq, 1);
+      assert.equal(bobChain.receipts[0]!.claims.prev_hash, null);
+      assert.equal(bobChain.receipts[0]!.claims.owner_account_id, "acct-bob");
+
+      // Enrolled Sheriff with zero uses receives an empty head
+      const carolFull = await pullAudit(carol, carolKeys.privateKey, 0);
+      assert.deepEqual(carolFull, { receipts: [], headSeq: 0, headHash: null });
     } finally {
       await h.close();
     }

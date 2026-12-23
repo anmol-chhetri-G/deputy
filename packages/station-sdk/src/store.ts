@@ -5,7 +5,7 @@
  * - explicit tenant bindings (`sheriff_kid -> owner_account_id`)
  * - atomic Badge use quotas (`use_count <= max_uses`)
  * - monotonic CRL watermarks (`ca`, `bcrl:<sheriff_kid>`)
- * - Station-signed hash-chained `UseReceipt` audit log
+ * - Per-Sheriff Station-signed hash-chained `UseReceipt` audit logs
  *
  * Async WebCrypto signing (`issueUseReceipt`) is serialized via an in-process
  * promise queue and NEVER runs inside an open SQLite transaction lock.
@@ -99,12 +99,13 @@ export class StationStore {
       );
 
       CREATE TABLE IF NOT EXISTS receipts (
-        seq INTEGER PRIMARY KEY,
         sheriff_kid TEXT NOT NULL,
+        seq INTEGER NOT NULL,
         badge_jti TEXT NOT NULL,
         receipt_hash TEXT NOT NULL UNIQUE,
         receipt_jws TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (sheriff_kid, seq)
       );
     `);
   }
@@ -186,30 +187,39 @@ export class StationStore {
     return row?.use_count ?? 0;
   }
 
-  getReceiptHead(): { readonly seq: number; readonly hash: string | null } {
+  getReceiptHead(
+    sheriffKid: string,
+  ): { readonly seq: number; readonly hash: string | null } {
+    if (!sheriffKid) {
+      throw new StationError("INVALID_ARGUMENT", 400, "sheriffKid is required");
+    }
     const row = this.db
       .prepare(
-        "SELECT seq, receipt_hash FROM receipts ORDER BY seq DESC LIMIT 1",
+        "SELECT seq, receipt_hash FROM receipts WHERE sheriff_kid = ? ORDER BY seq DESC LIMIT 1",
       )
-      .get() as { seq: number; receipt_hash: string } | undefined;
+      .get(sheriffKid) as { seq: number; receipt_hash: string } | undefined;
     if (!row) {
       return { seq: 0, hash: null };
     }
     return { seq: row.seq, hash: row.receipt_hash };
   }
 
-  listReceipts(options?: {
+  listReceipts(options: {
+    readonly sheriffKid: string;
     readonly afterSeq?: number;
     readonly limit?: number;
   }): StoredReceiptRow[] {
-    const afterSeq = options?.afterSeq ?? 0;
-    const limit = Math.min(Math.max(options?.limit ?? 1000, 1), 10_000);
+    if (!options.sheriffKid) {
+      throw new StationError("INVALID_ARGUMENT", 400, "sheriffKid is required");
+    }
+    const afterSeq = options.afterSeq ?? 0;
+    const limit = Math.min(Math.max(options.limit ?? 1000, 1), 10_000);
     const rows = this.db
       .prepare(
         `SELECT seq, sheriff_kid, badge_jti, receipt_hash, receipt_jws, created_at
-         FROM receipts WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+         FROM receipts WHERE sheriff_kid = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
       )
-      .all(afterSeq, limit) as {
+      .all(options.sheriffKid, afterSeq, limit) as {
       seq: number;
       sheriff_kid: string;
       badge_jti: string;
@@ -269,7 +279,7 @@ export class StationStore {
       }
       const nextCount = prevCount + 1;
 
-      const head = this.getReceiptHead();
+      const head = this.getReceiptHead(params.sheriffKid);
       const nextSeq = head.seq + 1;
 
       const receipt = await issueUseReceipt({
@@ -309,7 +319,7 @@ export class StationStore {
             "Badge quota state changed concurrently",
           );
         }
-        const currentHead = this.getReceiptHead();
+        const currentHead = this.getReceiptHead(params.sheriffKid);
         if (currentHead.seq !== head.seq || currentHead.hash !== head.hash) {
           throw new StationError(
             "RECEIPT_CHAIN_CONFLICT",

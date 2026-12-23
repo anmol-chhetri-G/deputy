@@ -356,8 +356,11 @@ export function createStation(config: StationConfig): StationInstance {
         throw new StationError("INVALID_CHALLENGE", 401, "Audit challenge already used");
       }
 
-      const rows = config.store.listReceipts({ afterSeq });
-      const head = config.store.getReceiptHead();
+      const rows = config.store.listReceipts({
+        sheriffKid: sheriffCert.kid,
+        afterSeq,
+      });
+      const head = config.store.getReceiptHead(sheriffCert.kid);
       res.status(200).json({
         receipts: rows.map((r) => r.receiptJws),
         headSeq: head.seq,
