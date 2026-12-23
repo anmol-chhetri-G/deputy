@@ -638,7 +638,9 @@ function parseCaCrlInput(input: X509Crl | string | Uint8Array): X509Crl {
     );
   }
   try {
-    return new X509Crl(input.slice());
+    const der = new Uint8Array(input.byteLength);
+    der.set(input);
+    return new X509Crl(der);
   } catch (cause) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_CRL,
@@ -819,7 +821,9 @@ export function parseCertificate(
     );
   }
   try {
-    return new X509Certificate(input.slice());
+    const der = new Uint8Array(input.byteLength);
+    der.set(input);
+    return new X509Certificate(der);
   } catch (cause) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_CERT,

@@ -101,7 +101,9 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   ) {
     return bytes.buffer;
   }
-  return bytes.slice().buffer;
+  // Use copyBytes rather than bytes.slice(): Node's Buffer.prototype.slice()
+  // returns a zero-copy view over the shared 64 KiB slab pool!
+  return copyBytes(bytes).buffer;
 }
 
 function copyBytes(bytes: Uint8Array): Bytes {
