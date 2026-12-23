@@ -21,6 +21,7 @@ import {
   deriveSealKey,
   deriveSessionKeys,
   issueIdentityCert,
+  sealData,
   signJws,
   verifyCertificate,
   verifyJws,
@@ -211,4 +212,8 @@ export function _verifyNegativeTypeContracts(
     iat: 1,
   };
   void [_badBadge, _badTranscript, _badReceipt];
+
+  // Sealed envelope kind restrictions
+  // @ts-expect-error sealData kind must be badge | file only
+  void sealData({ plaintext: bytes, kind: "receipt", recipientPublicKey: key });
 }

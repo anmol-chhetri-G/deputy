@@ -46,7 +46,9 @@ import {
   peekJwsHeader,
   randomBytes,
   randomNonce,
+  sealData,
   signJws,
+  unsealData,
   utf8Encode,
   verifyCaCrl,
   verifyCertificate,
@@ -841,6 +843,110 @@ describe("security fail-cases: crypto isolation & AEAD boundaries", () => {
             y: bytesToBase64Url(new Uint8Array(32)),
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_KEY },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 5: Hybrid .seal envelope tampering & recipient binding matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: hybrid .seal envelopes", () => {
+  it("passes positive baseline and blocks metadata tampering, kind swap, and wrong recipient", async (t) => {
+    const f = await createPkiFixture();
+    const otherEnc = await generateAgreementKeyPair();
+    const otherEpk = await exportPublicKeyJwk(otherEnc.publicKey);
+
+    const verifiedEnc = await verifyCertificate({
+      cert: f.deputyEnc.cert,
+      rootCert: f.ca.cert,
+      expectedRootFingerprint: f.ca.fingerprint,
+      expectedRole: "deputy",
+      expectedPurpose: "enc",
+      now: BASE_NOW,
+    });
+    const env = await sealData({
+      plaintext: utf8Encode("delegated-badge-jws"),
+      kind: "badge",
+      recipientPublicKey: verifiedEnc.publicKey,
+      senderKid: f.sheriff.kid,
+    });
+
+    const opened = await unsealData({
+      envelope: JSON.stringify(env),
+      recipientPrivateKey: f.deputyEncKeys.privateKey,
+      recipientPublicKey: f.deputyEncKeys.publicKey,
+      expectedKind: "badge",
+      expectedSenderKid: f.sheriff.kid,
+    });
+    assert.deepEqual(opened.plaintext, utf8Encode("delegated-badge-jws"));
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "sealed badge forwarded to wrong recipient rejected",
+        run: () =>
+          unsealData({
+            envelope: env,
+            recipientPrivateKey: otherEnc.privateKey,
+            recipientPublicKey: otherEnc.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.KID_MISMATCH },
+      },
+      {
+        name: "sealed badge presented where file expected rejected",
+        run: () =>
+          unsealData({
+            envelope: env,
+            recipientPrivateKey: f.deputyEncKeys.privateKey,
+            recipientPublicKey: f.deputyEncKeys.publicKey,
+            expectedKind: "file",
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SEAL_FORMAT },
+      },
+      {
+        name: "swapping epk breaks AAD and derivation (opaque DECRYPT_FAILED)",
+        run: () =>
+          unsealData({
+            envelope: { ...env, epk: otherEpk },
+            recipientPrivateKey: f.deputyEncKeys.privateKey,
+            recipientPublicKey: f.deputyEncKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "swapping kind metadata (badge -> file) breaks AAD",
+        run: () =>
+          unsealData({
+            envelope: { ...env, kind: "file" },
+            recipientPrivateKey: f.deputyEncKeys.privateKey,
+            recipientPublicKey: f.deputyEncKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "spoofing sender_kid metadata breaks AAD",
+        run: () =>
+          unsealData({
+            envelope: { ...env, sender_kid: f.attacker.kid },
+            recipientPrivateKey: f.deputyEncKeys.privateKey,
+            recipientPublicKey: f.deputyEncKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+      {
+        name: "bit-flip in seal auth tag throws opaque DECRYPT_FAILED",
+        run: () =>
+          unsealData({
+            envelope: { ...env, ciphertext: flipByteB64Url(env.ciphertext, true) },
+            recipientPrivateKey: f.deputyEncKeys.privateKey,
+            recipientPublicKey: f.deputyEncKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
       },
     ];
 

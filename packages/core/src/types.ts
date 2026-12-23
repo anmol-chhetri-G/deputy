@@ -76,6 +76,7 @@ export const DEFAULT_LEAF_CERT_VALID_DAYS = 365;
 export const DEFAULT_CA_CRL_VALID_DAYS = 7;
 export const MAX_CERT_INPUT_BYTES = 131_072;
 export const MAX_CRL_INPUT_BYTES = 1_048_576;
+export const DEFAULT_MAX_SEAL_BYTES = 16 * 1024 * 1024;
 
 /**
  * Error codes emitted by `@deputy/core` cryptographic and codec primitives.
@@ -106,6 +107,7 @@ export const DEPUTY_ERROR_CODES = {
   INVALID_CRL: "INVALID_CRL",
   CRL_EXPIRED: "CRL_EXPIRED",
   CRL_ROLLBACK: "CRL_ROLLBACK",
+  INVALID_SEAL_FORMAT: "INVALID_SEAL_FORMAT",
 } as const;
 export type DeputyErrorCode =
   (typeof DEPUTY_ERROR_CODES)[keyof typeof DEPUTY_ERROR_CODES];

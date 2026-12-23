@@ -11,3 +11,4 @@ export type {
 } from "./jws.ts";
 export * from "./keystore.ts";
 export * from "./pki.ts";
+export * from "./seal.ts";
