@@ -29,6 +29,7 @@ import {
   AES_GCM_IV_BYTES,
   AES_GCM_TAG_BITS,
   DEFAULT_MAX_SEAL_BYTES,
+  DEFAULT_MAX_SEAL_ENVELOPE_BYTES,
   DEPUTY_ERROR_CODES,
   DEPUTY_PROTOCOL_VERSION,
   DeputyError,
@@ -365,7 +366,7 @@ export async function unsealData(
 ): Promise<UnsealedData> {
   const maxEnvelopeBytes = resolvePositiveLimit(
     params.maxEnvelopeBytes,
-    DEFAULT_MAX_SEAL_BYTES,
+    DEFAULT_MAX_SEAL_ENVELOPE_BYTES,
     "maxEnvelopeBytes",
   );
   if (

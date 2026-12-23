@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_MAX_SEAL_BYTES,
+  DEFAULT_MAX_SEAL_ENVELOPE_BYTES,
   DEPUTY_ERROR_CODES,
   DeputyError,
   base64UrlToBytes,
@@ -315,6 +317,12 @@ describe("hybrid .seal & file encryption", () => {
         assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_SEAL_FORMAT);
         return true;
       },
+    );
+
+    // Default envelope cap must accommodate 4/3 base64url expansion of max plaintext
+    assert.ok(
+      DEFAULT_MAX_SEAL_ENVELOPE_BYTES >
+        Math.ceil((DEFAULT_MAX_SEAL_BYTES * 4) / 3),
     );
   });
 });

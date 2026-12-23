@@ -90,6 +90,44 @@ describe("2-round PoP sessions & audit challenges", () => {
       pop.transcriptJws,
     );
     assert.equal(utf8Decode(decRes), '{"status":"accepted"}');
+
+    // Custom ttlSeconds > 60 succeeds when caller passes challengeTtlSeconds
+    const longCh = await issueChallenge({
+      stationPrivateKey: station.privateKey,
+      stationKid,
+      ttlSeconds: 120,
+      now: NOW,
+    });
+    const longPop = await createPopRequest({
+      deputySignPrivateKey: deputy.privateKey,
+      deputySignKid: deputyKid,
+      verifiedChallenge: await verifyChallenge({
+        challengeJws: longCh.jws,
+        stationPublicKey: station.publicKey,
+        now: NOW,
+      }),
+      badgeJti: "badge-jti-long",
+      method: "POST",
+      path: "/payroll/submit",
+      body,
+      now: NOW,
+    });
+    const laterNow = new Date(NOW.getTime() + 95_000);
+    const verifiedLong = await verifyAndDecryptPopRequest({
+      transcriptJws: longPop.transcriptJws,
+      encryptedBody: longPop.encryptedBody,
+      deputySignPublicKey: deputy.publicKey,
+      expectedNonce: longCh.nonce,
+      expectedStationKid: stationKid,
+      expectedBadgeJti: "badge-jti-long",
+      expectedMethod: "POST",
+      expectedPath: "/payroll/submit",
+      stationEphemeralPrivateKey: longCh.ephemeralPrivateKey,
+      stationEphemeralPublicKey: longCh.ephemeralPublicKey,
+      challengeTtlSeconds: 120,
+      now: laterNow,
+    });
+    assert.deepEqual(verifiedLong.plaintext, body);
   });
 
   it("isolates audit challenges from PoP challenges and enforces expiry & aud", async () => {

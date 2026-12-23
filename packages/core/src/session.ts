@@ -160,6 +160,7 @@ export interface VerifyPopRequestParams {
   readonly expectedPath: string;
   readonly stationEphemeralPrivateKey: CryptoKey;
   readonly stationEphemeralPublicKey: CryptoKey;
+  readonly challengeTtlSeconds?: number;
   readonly now?: Date;
   readonly clockSkewSeconds?: number;
 }
@@ -715,9 +716,10 @@ export async function verifyAndDecryptPopRequest(
       "Transcript method/path does not match HTTP request",
     );
   }
+  const challengeTtlSeconds = resolveTtlSeconds(params.challengeTtlSeconds);
   if (
     payload.iat > nowSec + skew ||
-    payload.iat < nowSec - (DEFAULT_CHALLENGE_TTL_SECONDS + skew)
+    payload.iat < nowSec - (challengeTtlSeconds + skew)
   ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_TRANSCRIPT,

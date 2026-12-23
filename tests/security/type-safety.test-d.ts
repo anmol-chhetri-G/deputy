@@ -27,6 +27,7 @@ import {
   verifyAndDecryptPopRequest,
   verifyBadge,
   verifyCertificate,
+  verifyDocument,
   verifyJws,
 } from "../../packages/core/src/index.ts";
 import type {
@@ -245,4 +246,8 @@ export function _verifyNegativeTypeContracts(
     bodySha256: "h",
     useCount: 1,
   });
+
+  // Detached document verification requires exact documentBytes and key
+  // @ts-expect-error verifyDocument requires documentBytes
+  void verifyDocument({ docJws: jws, deputySignPublicKey: key });
 }

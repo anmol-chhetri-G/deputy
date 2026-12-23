@@ -16,3 +16,4 @@ export * from "./bcrl.ts";
 export * from "./badge.ts";
 export * from "./session.ts";
 export * from "./receipts.ts";
+export * from "./docs.ts";

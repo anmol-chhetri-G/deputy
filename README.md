@@ -163,7 +163,7 @@ The repository is structured as a `pnpm` monorepo running TypeScript directly vi
 - [x] Strict JWS ES256 signer/verifier with `typ` domain separation (`jws.ts`)
 - [x] Encrypted `.key.json` keystore (`keystore.ts`)
 - [x] Offline Registry CA, role-minimal X.509 certificates, `ca.crl`, and key rotation (`pki.ts`)
-- [ ] Badges, hybrid `.seal` / file encryption, 2-round PoP sessions, Badge CRL, Use Log, and detached document signing
+- [x] Badges, hybrid `.seal` / file encryption, 2-round PoP sessions, Badge CRL, Use Log, and detached document signing
 - [ ] Dedicated security test suite covering artifact tampering, impersonation, revocation, replay, MITM, and quota-burn DoS
 
 ### Tier 2: Reference Station & CLI (`packages/station-sdk`, `apps/*`)

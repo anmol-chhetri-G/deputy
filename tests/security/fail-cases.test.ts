@@ -56,6 +56,7 @@ import {
   randomNonce,
   sealData,
   sha256Base64Url,
+  signDocument,
   signJws,
   unsealData,
   utf8Encode,
@@ -66,6 +67,7 @@ import {
   verifyCaCrl,
   verifyCertificate,
   verifyChallenge,
+  verifyDocument,
   verifyJws,
   verifyReceiptChain,
 } from "../../packages/core/src/index.ts";
@@ -1470,6 +1472,108 @@ describe("security fail-cases: receipt audit chain", () => {
             stationPublicKey: f.stationKeys.publicKey,
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 9: Detached document signing tampering & authorization matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: detached document signing", () => {
+  it("passes positive baseline and blocks byte swap, traversal filename, and unauthorized Badge", async (t) => {
+    const f = await createPkiFixture();
+    const nowSec = Math.floor(BASE_NOW.getTime() / 1000);
+    const docBytes = utf8Encode("Legal agreement v1");
+    const badge = await verifyBadge({
+      badgeJws: (
+        await issueBadge({
+          sheriffPrivateKey: f.sheriffKeys.privateKey,
+          sheriffKid: f.sheriff.kid,
+          deputySignKid: f.deputySign.kid,
+          aud: "legal.station.local",
+          actions: ["doc:sign"],
+          maxUses: 1,
+          exp: nowSec + 3600,
+          now: BASE_NOW,
+        })
+      ).jws,
+      sheriffPublicKey: f.sheriffKeys.publicKey,
+      expectedAud: "legal.station.local",
+      requiredAction: "doc:sign",
+      now: BASE_NOW,
+    });
+    const signed = await signDocument({
+      deputySignPrivateKey: f.deputySignKeys.privateKey,
+      deputySignKid: f.deputySign.kid,
+      sheriffKid: f.sheriff.kid,
+      badgeJti: badge.claims.jti,
+      action: "doc:sign",
+      documentBytes: docBytes,
+      filename: "agreement.txt",
+      mimeType: "text/plain",
+      now: BASE_NOW,
+    });
+
+    const ok = await verifyDocument({
+      docJws: signed.jws,
+      documentBytes: docBytes,
+      deputySignPublicKey: f.deputySignKeys.publicKey,
+      authorizingBadge: badge,
+    });
+    assert.equal(ok.docSha256, signed.docSha256);
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "1-byte altered detached document rejected",
+        run: () =>
+          verifyDocument({
+            docJws: signed.jws,
+            documentBytes: utf8Encode("Legal agreement v2"),
+            deputySignPublicKey: f.deputySignKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.DOC_HASH_MISMATCH },
+      },
+      {
+        name: "path traversal filename rejected on sign",
+        run: () =>
+          signDocument({
+            deputySignPrivateKey: f.deputySignKeys.privateKey,
+            deputySignKid: f.deputySign.kid,
+            sheriffKid: f.sheriff.kid,
+            badgeJti: badge.claims.jti,
+            action: "doc:sign",
+            documentBytes: docBytes,
+            filename: "../../etc/passwd",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_DOC },
+      },
+      {
+        name: "attacker key verifying Deputy's detached doc fails INVALID_SIGNATURE",
+        run: () =>
+          verifyDocument({
+            docJws: signed.jws,
+            documentBytes: docBytes,
+            deputySignPublicKey: f.attackerKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
+      },
+      {
+        name: "mismatched authorizing Badge jti rejected",
+        run: () =>
+          verifyDocument({
+            docJws: signed.jws,
+            documentBytes: docBytes,
+            deputySignPublicKey: f.deputySignKeys.publicKey,
+            expectedBadgeJti: "wrong-badge-jti",
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_DOC },
       },
     ];
 
