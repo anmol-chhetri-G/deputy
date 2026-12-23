@@ -4,7 +4,7 @@
 
 Deputy replaces password sharing and bearer-cookie handoffs with cryptographically signed **Badges**—narrow capabilities bound to a delegate's key, restricted to specific actions and a single target server, and verified fail-closed on every request.
 
-> **Status:** Active development (Tier 1 Core; Tier 2 Reference Station & CLI follow). This document describes the protocol design, cryptographic architecture, and implementation plan. Components marked **(Planned)** are deferred until the core protocol and reference server are complete.
+> **Status:** Tier 1 (Core Protocol) and Tier 2 (Station SDK, Reference Station, & CLI) complete; Tier 3 extensions planned. Components marked **(Planned)** are deferred.
 
 ---
 
@@ -168,8 +168,8 @@ The repository is structured as a `pnpm` monorepo running TypeScript directly vi
 
 ### Tier 2: Reference Station & CLI (`packages/station-sdk`, `apps/*`)
 - [x] `@deputy/station-sdk`: 3-phase fail-closed Express middleware, bounded RAM challenge map, `node:sqlite` WAL store
-- [ ] `apps/demo-station`: Reference endpoints (Payroll, Healthcare Labs, Legal Document Verification)
-- [ ] `apps/cli`: Unified `deputy` CLI for CA, Sheriff, Deputy, key rotation, document signing, and receipt auditing
+- [x] `apps/demo-station`: Reference endpoints (Payroll, Healthcare Labs, Legal Document Verification)
+- [x] `apps/cli`: Unified `deputy` CLI for CA, Sheriff, Deputy, key rotation, document signing, and receipt auditing
 
 ### Tier 3: Planned Extensions (Deferred)
 - [ ] Browser Extension (Manifest V3) approval UI and non-extractable IndexedDB key vault
@@ -208,8 +208,12 @@ deputy/
 git clone https://github.com/anmol-chhetri-G/deputy.git
 cd deputy
 pnpm install
-pnpm typecheck   # strict tsc --noEmit
-pnpm test        # runs unit and smoke tests via node --test
+pnpm typecheck        # strict tsc --noEmit (includes type-safety.test-d.ts)
+pnpm test             # package unit tests (core + station-sdk)
+pnpm test:apps        # demo-station and CLI end-to-end tests
+pnpm test:security    # GoogleTest-style negative fail-case suite
+pnpm test:integration # full Tier 1 protocol lifecycle test
+pnpm test:all         # runs all of the above
 ```
 
 ---

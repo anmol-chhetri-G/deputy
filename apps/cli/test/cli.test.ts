@@ -1,0 +1,288 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { AddressInfo } from "node:net";
+import { decryptKeystore, parseCertificate } from "@deputy/core";
+import { StationStore } from "../../../packages/station-sdk/src/index.ts";
+import { createDemoStationApp } from "../../demo-station/src/app.ts";
+
+const execFileAsync = promisify(execFile);
+const CLI_ENTRY = resolve("apps/cli/src/index.ts");
+
+async function runCli(
+  args: string[],
+  env?: Record<string, string>,
+): Promise<Record<string, unknown>> {
+  const { stdout } = await execFileAsync(process.execPath, [CLI_ENTRY, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+  return JSON.parse(stdout) as Record<string, unknown>;
+}
+
+describe("@deputy/cli end-to-end workflow against demo-station", () => {
+  it("runs CA init/issue, badge issue/seal/unseal, BCRL, PoP request, doc sign/verify, file seal/unseal, audit pull, and key rotation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "deputy-cli-"));
+    const pkiDir = join(dir, "pki");
+    const env = {
+      DEPUTY_CA_PW: "ca-pass-123",
+      DEPUTY_ACTOR_PW: "actor-pass-123",
+    };
+
+    try {
+      // 1. CA init + issue role-minimal certs (check 0600 permissions!)
+      const caInit = await runCli(
+        ["ca", "init", "--cn", "Deputy Root", "--out", pkiDir, "--password-env", "DEPUTY_CA_PW"],
+        env,
+      );
+      const rootPin = caInit.fingerprint as string;
+      assert.match(rootPin, /^[0-9a-f]{64}$/);
+      assert.equal(statSync(join(pkiDir, "ca.key.json")).mode & 0o777, 0o600);
+
+      const sheriffIssued = await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "alice",
+          "--role", "sheriff",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "bob",
+          "--role", "deputy",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "demo.station.local",
+          "--role", "station",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      assert.equal(statSync(join(pkiDir, "deputy-sign.key.json")).mode & 0o777, 0o600);
+      assert.equal(statSync(join(pkiDir, "deputy-enc.key.json")).mode & 0o777, 0o600);
+
+      // 2. Sheriff issues & seals Badge + BCRL; Deputy unseals
+      const badgeIssued = await runCli(
+        [
+          "badge", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--aud", "demo.station.local",
+          "--action", "payroll:submit", "doc:sign",
+          "--max-uses", "2",
+          "--out", join(dir, "badge.jws"),
+          "--seal-to", join(pkiDir, "deputy-enc.pem"),
+          "--seal-out", join(dir, "badge.seal"),
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "badge", "unseal",
+          "--enc-key", join(pkiDir, "deputy-enc.key.json"),
+          "--enc-cert", join(pkiDir, "deputy-enc.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--in", join(dir, "badge.seal"),
+          "--out", join(dir, "badge-unsealed.jws"),
+          "--sender-kid", sheriffIssued.signKid as string,
+        ],
+        env,
+      );
+      assert.equal(
+        readFileSync(join(dir, "badge-unsealed.jws"), "utf8"),
+        readFileSync(join(dir, "badge.jws"), "utf8"),
+      );
+
+      await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "1",
+          "--out", join(dir, `${sheriffIssued.signKid as string}.crl.jws`),
+        ],
+        env,
+      );
+
+      // 3. Boot live demo-station and send 2-round PoP request + audit pull via CLI
+      const stationKey = await decryptKeystore(
+        readFileSync(join(pkiDir, "station-sign.key.json"), "utf8"),
+        env.DEPUTY_ACTOR_PW,
+      );
+      const stationCert = parseCertificate(readFileSync(join(pkiDir, "station-sign.pem"), "utf8"));
+      const store = new StationStore(":memory:");
+      store.enrollSheriff({
+        sheriffKid: sheriffIssued.signKid as string,
+        ownerAccountId: "acct-alice",
+        certPem: readFileSync(join(pkiDir, "sheriff-sign.pem"), "utf8"),
+      });
+      const { app } = createDemoStationApp({
+        stationAud: "demo.station.local",
+        stationKid: stationKey.kid,
+        stationPrivateKey: stationKey.privateKey,
+        stationCertRawDer: new Uint8Array(stationCert.rawData),
+        rootCertPem: readFileSync(join(pkiDir, "ca.pem"), "utf8"),
+        pinnedRootFingerprint: rootPin,
+        store,
+        getCaCrlPem: () => readFileSync(join(pkiDir, "ca.crl"), "utf8"),
+        getBadgeCrlJws: (kid) => readFileSync(join(dir, `${kid}.crl.jws`), "utf8"),
+      });
+      const server = app.listen(0, "127.0.0.1");
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        const reqOut = await runCli(
+          [
+            "request", "send",
+            "--url", baseUrl,
+            "--path", "/payroll/submit",
+            "--badge", join(dir, "badge-unsealed.jws"),
+            "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+            "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+            "--password-env", "DEPUTY_ACTOR_PW",
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--aud", "demo.station.local",
+            "--body", '{"employeeId":"emp-1","amount":900,"period":"2026-W52"}',
+          ],
+          env,
+        );
+        assert.equal((reqOut.response as { status: string }).status, "submitted");
+
+        const auditOut = await runCli(
+          [
+            "audit", "pull",
+            "--url", baseUrl,
+            "--key", join(pkiDir, "sheriff-sign.key.json"),
+            "--cert", join(pkiDir, "sheriff-sign.pem"),
+            "--password-env", "DEPUTY_ACTOR_PW",
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+          ],
+          env,
+        );
+        assert.equal(auditOut.verified, true);
+        assert.equal(auditOut.headSeq, 1);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        store.close();
+      }
+
+      // 4. Detached document sign/verify + tampered doc rejected
+      const docPath = join(dir, "memo.txt");
+      writeFileSync(docPath, "Approved memo v1");
+      await runCli(
+        [
+          "doc", "sign",
+          "--key", join(pkiDir, "deputy-sign.key.json"),
+          "--cert", join(pkiDir, "deputy-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--sheriff-kid", sheriffIssued.signKid as string,
+          "--badge-jti", badgeIssued.jti as string,
+          "--action", "doc:sign",
+          "--in", docPath,
+          "--out", join(dir, "memo.sig"),
+          "--mime-type", "text/plain",
+        ],
+        env,
+      );
+      const docOk = await runCli([
+        "doc", "verify",
+        "--sig", join(dir, "memo.sig"),
+        "--in", docPath,
+        "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+        "--root-cert", join(pkiDir, "ca.pem"),
+        "--root-pin", rootPin,
+        "--ca-crl", join(pkiDir, "ca.crl"),
+        "--action", "doc:sign",
+      ]);
+      assert.equal(docOk.verified, true);
+
+      writeFileSync(docPath, "Approved memo v2");
+      await assert.rejects(() =>
+        runCli([
+          "doc", "verify",
+          "--sig", join(dir, "memo.sig"),
+          "--in", docPath,
+          "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--root-cert", join(pkiDir, "ca.pem"),
+          "--root-pin", rootPin,
+        ]),
+      );
+
+      // 5. Hybrid file seal/unseal
+      const secretPath = join(dir, "secret.bin");
+      writeFileSync(secretPath, "binary-payload-123");
+      await runCli([
+        "file", "seal",
+        "--to", join(pkiDir, "deputy-enc.pem"),
+        "--in", secretPath,
+        "--out", join(dir, "secret.seal"),
+      ]);
+      await runCli(
+        [
+          "file", "unseal",
+          "--enc-key", join(pkiDir, "deputy-enc.key.json"),
+          "--enc-cert", join(pkiDir, "deputy-enc.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--in", join(dir, "secret.seal"),
+          "--out", join(dir, "secret.out"),
+        ],
+        env,
+      );
+      assert.equal(readFileSync(join(dir, "secret.out"), "utf8"), "binary-payload-123");
+
+      // 6. Key rotation updates ca.crl to #2
+      const rotOut = await runCli(
+        [
+          "ca", "rotate",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--old-cert", join(pkiDir, "deputy-sign.pem"),
+          "--out", join(dir, "rotated"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-number", "2",
+          "--prev-crl", join(pkiDir, "ca.crl"),
+        ],
+        env,
+      );
+      assert.equal(rotOut.crlNumber, 2);
+      assert.equal(rotOut.role, "deputy");
+      assert.equal(rotOut.purpose, "sign");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
