@@ -1201,6 +1201,18 @@ export async function issueCaCrl(
   };
 }
 
+function freezeSet<T>(set: Set<T>): ReadonlySet<T> {
+  const blockMutation = (): never => {
+    throw new TypeError("VerifiedCrl.revokedSerials is read-only");
+  };
+  Object.defineProperties(set, {
+    add: { value: blockMutation, writable: false, configurable: false },
+    delete: { value: blockMutation, writable: false, configurable: false },
+    clear: { value: blockMutation, writable: false, configurable: false },
+  });
+  return Object.freeze(set);
+}
+
 /**
  * Verifies a static `ca.crl` fail-closed against the pinned Registry CA root,
  * enforcing mandatory `nextUpdate`, `cRLNumber` monotonicity, and ECDSA-SHA256.
@@ -1278,9 +1290,10 @@ export async function verifyCaCrl(
   return {
     crl,
     crlNumber,
-    thisUpdate: crl.thisUpdate,
-    nextUpdate: crl.nextUpdate,
-    revokedSerials,
+    thisUpdate: new Date(crl.thisUpdate.getTime()),
+    nextUpdate: new Date(crl.nextUpdate.getTime()),
+    // Note: Set.prototype.delete.call(...) on internal slots is covered by P3-2's crl.entries cross-check.
+    revokedSerials: freezeSet(revokedSerials),
     rootFingerprint,
   };
 }

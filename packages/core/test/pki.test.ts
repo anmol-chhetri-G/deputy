@@ -1440,6 +1440,95 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     }
   });
 
+  it("returns defensive Date copies and frozen revokedSerials on VerifiedCrl (P3-1)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const leafKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const leaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "revoked-alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const crl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      entries: [{ serialNumber: leaf.serialNumber, reason: X509CrlReason.keyCompromise }],
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const vcrl = await verifyCaCrl({
+      crl: crl.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+
+    // Defensive Date copies (distinct instances from embedded X509Crl dates)
+    assert.notEqual(vcrl.thisUpdate, vcrl.crl.thisUpdate);
+    assert.notEqual(vcrl.nextUpdate, vcrl.crl.nextUpdate);
+    const originalThisUpdateMs = vcrl.crl.thisUpdate.getTime();
+    const originalNextUpdateMs = vcrl.crl.nextUpdate!.getTime();
+    assert.equal(vcrl.thisUpdate.getTime(), originalThisUpdateMs);
+    assert.equal(vcrl.nextUpdate.getTime(), originalNextUpdateMs);
+
+    // Frozen Set preserves ReadonlySet behavior while blocking mutation methods
+    assert.equal(vcrl.revokedSerials instanceof Set, true);
+    assert.equal(vcrl.revokedSerials.size, 1);
+    assert.equal(vcrl.revokedSerials.has(leaf.serialNumber), true);
+    assert.deepEqual([...vcrl.revokedSerials], [leaf.serialNumber]);
+    const seen: string[] = [];
+    vcrl.revokedSerials.forEach((s) => seen.push(s));
+    assert.deepEqual(seen, [leaf.serialNumber]);
+
+    const mutable = vcrl.revokedSerials as Set<string>;
+    assert.throws(() => mutable.add("deadbeef"), TypeError);
+    assert.throws(() => mutable.delete(leaf.serialNumber), TypeError);
+    assert.throws(() => mutable.clear(), TypeError);
+    assert.equal(vcrl.revokedSerials.size, 1);
+    assert.equal(vcrl.revokedSerials.has(leaf.serialNumber), true);
+
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: vcrl,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+
+    // Mutating returned Date copies must not mutate embedded X509Crl dates and fails closed
+    vcrl.thisUpdate.setFullYear(2000);
+    vcrl.nextUpdate.setFullYear(2099);
+    assert.equal(vcrl.crl.thisUpdate.getTime(), originalThisUpdateMs);
+    assert.equal(vcrl.crl.nextUpdate!.getTime(), originalNextUpdateMs);
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: vcrl,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+  });
+
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
     const caKeys = await generateSigningKeyPair();
     const oldKeys = await generateSigningKeyPair();
