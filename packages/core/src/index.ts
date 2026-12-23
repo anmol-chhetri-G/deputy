@@ -15,3 +15,4 @@ export * from "./seal.ts";
 export * from "./bcrl.ts";
 export * from "./badge.ts";
 export * from "./session.ts";
+export * from "./receipts.ts";

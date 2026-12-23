@@ -50,6 +50,7 @@ import {
   issueCaCrl,
   issueChallenge,
   issueIdentityCert,
+  issueUseReceipt,
   peekJwsHeader,
   randomBytes,
   randomNonce,
@@ -66,6 +67,7 @@ import {
   verifyCertificate,
   verifyChallenge,
   verifyJws,
+  verifyReceiptChain,
 } from "../../packages/core/src/index.ts";
 import type {
   DeputyErrorCode,
@@ -1339,6 +1341,135 @@ describe("security fail-cases: 2-round PoP sessions & audit challenges", () => {
         run: () =>
           decryptSessionResponse(pop.resKey, encRes, badHashTranscript),
         expect: { code: DEPUTY_ERROR_CODES.DECRYPT_FAILED, opaque: true },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite 8: Receipt chain truncation, fork & wrong-signer matrix
+// ---------------------------------------------------------------------------
+
+describe("security fail-cases: receipt audit chain", () => {
+  it("passes positive baseline and blocks truncation, deletion, forks, and non-Station signatures", async (t) => {
+    const f = await createPkiFixture();
+    const bodyHash = await sha256Base64Url(utf8Encode("{}"));
+    const r1 = await issueUseReceipt({
+      stationPrivateKey: f.stationKeys.privateKey,
+      stationKid: f.station.kid,
+      seq: 1,
+      prevHash: null,
+      badgeJti: "b-1",
+      sheriffKid: f.sheriff.kid,
+      deputyKid: f.deputySign.kid,
+      ownerAccountId: "acct-alice",
+      action: "payroll:submit",
+      method: "POST",
+      path: "/payroll/submit",
+      bodySha256: bodyHash,
+      useCount: 1,
+      now: BASE_NOW,
+    });
+    const r2 = await issueUseReceipt({
+      stationPrivateKey: f.stationKeys.privateKey,
+      stationKid: f.station.kid,
+      seq: 2,
+      prevHash: r1.hash,
+      badgeJti: "b-1",
+      sheriffKid: f.sheriff.kid,
+      deputyKid: f.deputySign.kid,
+      ownerAccountId: "acct-alice",
+      action: "payroll:submit",
+      method: "POST",
+      path: "/payroll/submit",
+      bodySha256: bodyHash,
+      useCount: 2,
+      now: BASE_NOW,
+    });
+    const r2Fork = await issueUseReceipt({
+      stationPrivateKey: f.stationKeys.privateKey,
+      stationKid: f.station.kid,
+      seq: 2,
+      prevHash: r1.hash,
+      badgeJti: "b-2",
+      sheriffKid: f.sheriff.kid,
+      deputyKid: f.deputySign.kid,
+      ownerAccountId: "acct-alice",
+      action: "payroll:submit",
+      method: "POST",
+      path: "/payroll/submit",
+      bodySha256: bodyHash,
+      useCount: 1,
+      now: BASE_NOW,
+    });
+    const forgedReceipt = await issueUseReceipt({
+      stationPrivateKey: f.attackerKeys.privateKey,
+      stationKid: f.attacker.kid,
+      seq: 1,
+      prevHash: null,
+      badgeJti: "b-1",
+      sheriffKid: f.sheriff.kid,
+      deputyKid: f.deputySign.kid,
+      ownerAccountId: "acct-alice",
+      action: "payroll:submit",
+      method: "POST",
+      path: "/payroll/submit",
+      bodySha256: bodyHash,
+      useCount: 1,
+      now: BASE_NOW,
+    });
+
+    const ok = await verifyReceiptChain({
+      receiptJwsList: [r1.jws, r2.jws],
+      stationPublicKey: f.stationKeys.publicKey,
+      expectedStationKid: f.station.kid,
+      expectedSheriffKid: f.sheriff.kid,
+      pinnedHead: { seq: 2, hash: r2.hash },
+    });
+    assert.equal(ok.headHash, r2.hash);
+
+    const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
+      {
+        name: "tail truncation below Sheriff pinned head rejected",
+        run: () =>
+          verifyReceiptChain({
+            receiptJwsList: [r1.jws],
+            stationPublicKey: f.stationKeys.publicKey,
+            pinnedHead: { seq: 2, hash: r2.hash },
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.RECEIPT_TRUNCATED },
+      },
+      {
+        name: "history fork at pinned head rejected",
+        run: () =>
+          verifyReceiptChain({
+            receiptJwsList: [r1.jws, r2Fork.jws],
+            stationPublicKey: f.stationKeys.publicKey,
+            pinnedHead: { seq: 2, hash: r2.hash },
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.RECEIPT_CHAIN_BROKEN },
+      },
+      {
+        name: "reordered receipt chain rejected",
+        run: () =>
+          verifyReceiptChain({
+            receiptJwsList: [r2.jws, r1.jws],
+            stationPublicKey: f.stationKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.RECEIPT_CHAIN_BROKEN },
+      },
+      {
+        name: "receipt forged by non-Station key rejected",
+        run: () =>
+          verifyReceiptChain({
+            receiptJwsList: [forgedReceipt.jws],
+            stationPublicKey: f.stationKeys.publicKey,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_SIGNATURE },
       },
     ];
 

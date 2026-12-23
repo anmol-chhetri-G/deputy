@@ -21,6 +21,7 @@ import {
   deriveSealKey,
   deriveSessionKeys,
   issueIdentityCert,
+  issueUseReceipt,
   sealData,
   signJws,
   verifyAndDecryptPopRequest,
@@ -226,4 +227,22 @@ export function _verifyNegativeTypeContracts(
   // PoP transcript verification requires explicit request & badge bindings
   // @ts-expect-error verifyAndDecryptPopRequest requires nonce, station, badge, method, path, and ephemeral keys
   void verifyAndDecryptPopRequest({ transcriptJws: jws, deputySignPublicKey: key });
+
+  // Genesis receipt prev_hash must be string | null (never undefined)
+  void issueUseReceipt({
+    stationPrivateKey: key,
+    stationKid: "st",
+    seq: 1,
+    // @ts-expect-error prevHash must be string | null
+    prevHash: undefined,
+    badgeJti: "b",
+    sheriffKid: "s",
+    deputyKid: "d",
+    ownerAccountId: "acct",
+    action: "pay",
+    method: "POST",
+    path: "/pay",
+    bodySha256: "h",
+    useCount: 1,
+  });
 }
