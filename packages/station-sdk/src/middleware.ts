@@ -190,19 +190,22 @@ export function createStation(config: StationConfig): StationInstance {
   const getNow = config.now ?? (() => new Date());
   const challengeTtlSeconds = Math.ceil(challengeCache.ttlMs / 1000);
 
-  const loadVerifiedCaCrl = async (now: Date): Promise<VerifiedCrl> => {
+  const loadVerifiedCaCrl = async (
+    now: Date,
+  ): Promise<{ caCrl: VerifiedCrl; minCrlNumber: number }> => {
     const caCrlPem = await config.getCaCrlPem();
     if (!caCrlPem) {
       throw new StationError("INVALID_CRL", 403, "Station ca.crl is unavailable");
     }
     const minCrlNumber = config.store.getCrlWatermark("ca");
-    return verifyCaCrl({
+    const caCrl = await verifyCaCrl({
       crl: caCrlPem,
       rootCert: config.rootCertPem,
       expectedRootFingerprint: config.pinnedRootFingerprint,
       minCrlNumber,
       now,
     });
+    return { caCrl, minCrlNumber };
   };
 
   const jsonParser = express.json({ limit: config.maxJsonBodyBytes ?? "256kb" });
@@ -293,7 +296,7 @@ export function createStation(config: StationConfig): StationInstance {
         throw new StationError("INVALID_REQUEST", 400, "Invalid afterSeq");
       }
 
-      const caCrl = await loadVerifiedCaCrl(now);
+      const { caCrl, minCrlNumber } = await loadVerifiedCaCrl(now);
       const sheriffCertDer = extractSingleLeafCertDer(
         body.proofJws,
         "Audit proof",
@@ -304,6 +307,7 @@ export function createStation(config: StationConfig): StationInstance {
         rootCert: config.rootCertPem,
         expectedRootFingerprint: config.pinnedRootFingerprint,
         verifiedCrl: caCrl,
+        minCrlNumber,
         expectedRole: "sheriff",
         expectedPurpose: "sign",
         now,
@@ -371,7 +375,7 @@ export function createStation(config: StationConfig): StationInstance {
         const now = getNow();
         // Phase 1 (RAM-only, 0 DB writes, 0 uses burned)
         const outer = parseOuterRequestBody(req.body);
-        const caCrl = await loadVerifiedCaCrl(now);
+        const { caCrl, minCrlNumber } = await loadVerifiedCaCrl(now);
 
         const sheriffCertDer = extractSingleLeafCertDer(
           outer.badgeJws,
@@ -383,6 +387,7 @@ export function createStation(config: StationConfig): StationInstance {
           rootCert: config.rootCertPem,
           expectedRootFingerprint: config.pinnedRootFingerprint,
           verifiedCrl: caCrl,
+          minCrlNumber,
           expectedRole: "sheriff",
           expectedPurpose: "sign",
           now,
@@ -406,6 +411,7 @@ export function createStation(config: StationConfig): StationInstance {
           rootCert: config.rootCertPem,
           expectedRootFingerprint: config.pinnedRootFingerprint,
           verifiedCrl: caCrl,
+          minCrlNumber,
           expectedRole: "deputy",
           expectedPurpose: "sign",
           now,

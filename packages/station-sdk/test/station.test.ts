@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import express from "express";
 import type { AddressInfo } from "node:net";
 import {
+  DEPUTY_ERROR_CODES,
   DEPUTY_PROTOCOL_VERSION,
   JWS_TYPES,
   base64ToBytes,
@@ -170,6 +171,7 @@ async function setupStationHarness(options?: {
       rootCert: ca.pem,
       expectedRootFingerprint: ca.fingerprint,
       crl: activeCaCrlPem!,
+      minCrlNumber: 0,
       expectedRole: "station",
       expectedPurpose: "sign",
       now: currentNow,
@@ -368,6 +370,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
             rootCert: h.ca.pem,
             expectedRootFingerprint: h.ca.fingerprint,
             crl: h.caCrl2.pem,
+            minCrlNumber: 2,
             now: h.getNow(),
           })
         ).publicKey,
@@ -488,11 +491,23 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       assert.equal(h.store.getCrlWatermark("ca"), 2);
       assert.equal(h.store.getCrlWatermark(`bcrl:${h.sheriff.kid}`), 1);
 
-      // Downgrading ca.crl below persisted watermark fails closed with 403
+      // Downgrading ca.crl below persisted watermark fails closed with 403 CRL_ROLLBACK
+      // using a fresh unconsumed badge so quota exhaustion cannot mask the rejection.
+      const rollbackBadge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
       h.setCaCrlPem(h.caCrl1.pem);
       const ch2 = await h.fetchChallenge();
       const rollbackReq = await h.buildRequest({
-        badgeJws: goodBadge.jws,
+        badgeJws: rollbackBadge.jws,
         challengeJws: ch2.data.challengeJws,
         nonce: ch2.data.nonce,
       });
@@ -502,6 +517,50 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
         body: JSON.stringify(rollbackReq.payload),
       });
       assert.equal(rRollback.status, 403);
+      const rRollbackJson = (await rRollback.json()) as { error: string };
+      assert.equal(rRollbackJson.error, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+      assert.equal(h.store.getBadgeUseCount(rollbackBadge.claims.jti), 0);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
+
+      // POST /deputy/audit/receipts also enforces persisted CA CRL watermark
+      const auditChRes = await fetch(`${h.baseUrl}/deputy/audit/challenge`, {
+        method: "POST",
+      });
+      assert.equal(auditChRes.status, 200);
+      const auditCh = (await auditChRes.json()) as { nonce: string };
+      const auditBodyHash = await sha256Base64Url(
+        utf8Encode(JSON.stringify({ nonce: auditCh.nonce, afterSeq: 0 })),
+      );
+      const auditProofJws = await signJws(
+        {
+          v: DEPUTY_PROTOCOL_VERSION,
+          action: "audit:pull",
+          nonce: auditCh.nonce,
+          station_kid: h.stationCert.kid,
+          method: "POST",
+          path: "/deputy/audit/receipts",
+          body_sha256: auditBodyHash,
+          iat: nowSec,
+        },
+        h.sheriffKeys.privateKey,
+        {
+          typ: JWS_TYPES.TRANSCRIPT,
+          kid: h.sheriff.kid,
+          x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+        },
+      );
+      const auditRollbackRes = await fetch(`${h.baseUrl}/deputy/audit/receipts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          nonce: auditCh.nonce,
+          proofJws: auditProofJws,
+          afterSeq: 0,
+        }),
+      });
+      assert.equal(auditRollbackRes.status, 403);
+      const auditRollbackJson = (await auditRollbackRes.json()) as { error: string };
+      assert.equal(auditRollbackJson.error, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
       assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
     } finally {
       await h.close();
@@ -721,6 +780,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
           rootCert: h.ca.pem,
           expectedRootFingerprint: h.ca.fingerprint,
           crl: h.caCrl2.pem,
+          minCrlNumber: 2,
           now,
         })
       ).publicKey;

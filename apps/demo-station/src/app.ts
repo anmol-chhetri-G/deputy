@@ -150,11 +150,12 @@ export function createDemoStationApp(config: DemoStationConfig): DemoStation {
       if (!caCrlPem) {
         throw new StationError("INVALID_CRL", 403, "Station ca.crl is unavailable");
       }
+      const minCrlNumber = config.store.getCrlWatermark("ca");
       const verifiedCrl = await verifyCaCrl({
         crl: caCrlPem,
         rootCert: config.rootCertPem,
         expectedRootFingerprint: config.pinnedRootFingerprint,
-        minCrlNumber: config.store.getCrlWatermark("ca"),
+        minCrlNumber,
         now,
       });
       const signerCert = await verifyCertificate({
@@ -162,6 +163,7 @@ export function createDemoStationApp(config: DemoStationConfig): DemoStation {
         rootCert: config.rootCertPem,
         expectedRootFingerprint: config.pinnedRootFingerprint,
         verifiedCrl,
+        minCrlNumber,
         expectedRole: "deputy",
         expectedPurpose: "sign",
         now,

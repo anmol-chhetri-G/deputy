@@ -73,6 +73,17 @@ function parseNonNegInt(value: string, label: string): number {
   return n;
 }
 
+function parseMinCrlNumber(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new Error("min-crl-number must be a non-negative safe integer");
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error("min-crl-number must be a non-negative safe integer");
+  }
+  return n;
+}
+
 function parseCrlReason(reason?: string): X509CrlReason {
   switch ((reason ?? "keyCompromise").toLowerCase()) {
     case "unspecified":
@@ -92,11 +103,13 @@ async function verifyRequiredCaCrl(opts: {
   caCrlPath: string;
   rootCertPem: string;
   rootPin: string;
+  minCrlNumber: number;
 }) {
   return verifyCaCrl({
     crl: readFileSync(opts.caCrlPath, "utf8"),
     rootCert: opts.rootCertPem,
     expectedRootFingerprint: opts.rootPin,
+    minCrlNumber: opts.minCrlNumber,
   });
 }
 
@@ -483,9 +496,11 @@ export function buildCli(): Command {
     .requiredOption("--root-cert <file>", "Pinned root CA certificate PEM")
     .requiredOption("--root-pin <hex>", "Pinned root CA SHA-256 hex fingerprint")
     .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
+    .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .requiredOption("--aud <station>", "Expected Station audience")
     .requiredOption("--body <json>", "JSON request body string")
     .action(async (opts) => {
+      const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
       const password = readPassword(opts);
       const deputyKey = await decryptKeystore(readFileSync(opts.deputyKey, "utf8"), password);
       const deputyCertPem = readFileSync(opts.deputyCert, "utf8");
@@ -495,6 +510,7 @@ export function buildCli(): Command {
         caCrlPath: opts.caCrl,
         rootCertPem,
         rootPin: opts.rootPin,
+        minCrlNumber,
       });
 
       const chRes = await fetch(`${opts.url}/deputy/challenge`, { method: "POST" });
@@ -511,6 +527,7 @@ export function buildCli(): Command {
         rootCert: rootCertPem,
         expectedRootFingerprint: opts.rootPin,
         verifiedCrl: verifiedCaCrl,
+        minCrlNumber,
         expectedRole: "station",
         expectedPurpose: "sign",
       });
@@ -607,21 +624,25 @@ export function buildCli(): Command {
     .requiredOption("--root-cert <file>")
     .requiredOption("--root-pin <hex>")
     .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
+    .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .option("--sheriff-kid <kid>")
     .option("--badge-jti <jti>")
     .option("--action <action>")
     .action(async (opts) => {
+      const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
       const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
         rootCertPem,
         rootPin: opts.rootPin,
+        minCrlNumber,
       });
       const deputyCert = await verifyCertificate({
         cert: readFileSync(opts.deputyCert, "utf8"),
         rootCert: rootCertPem,
         expectedRootFingerprint: opts.rootPin,
         verifiedCrl: verifiedCaCrl,
+        minCrlNumber,
         expectedRole: "deputy",
         expectedPurpose: "sign",
       });
@@ -703,10 +724,12 @@ export function buildCli(): Command {
     .requiredOption("--root-cert <file>")
     .requiredOption("--root-pin <hex>")
     .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
+    .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .option("--after-seq <n>", "Pull receipts after sequence number", "0")
     .option("--pinned-seq <n>")
     .option("--pinned-hash <hash>")
     .action(async (opts) => {
+      const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
       const password = readPassword(opts);
       const sheriffKey = await decryptKeystore(readFileSync(opts.key, "utf8"), password);
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
@@ -716,6 +739,7 @@ export function buildCli(): Command {
         caCrlPath: opts.caCrl,
         rootCertPem,
         rootPin: opts.rootPin,
+        minCrlNumber,
       });
 
       const chRes = await fetch(`${opts.url}/deputy/audit/challenge`, { method: "POST" });
@@ -732,6 +756,7 @@ export function buildCli(): Command {
         rootCert: rootCertPem,
         expectedRootFingerprint: opts.rootPin,
         verifiedCrl: verifiedCaCrl,
+        minCrlNumber,
         expectedRole: "station",
         expectedPurpose: "sign",
       });

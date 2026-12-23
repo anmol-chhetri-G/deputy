@@ -26,6 +26,7 @@ import {
   signJws,
   verifyAndDecryptPopRequest,
   verifyBadge,
+  verifyCaCrl,
   verifyCertificate,
   verifyDocument,
   verifyJws,
@@ -164,6 +165,7 @@ export function _verifyNegativeTypeContracts(
     rootCert: certPem,
     expectedRootFingerprint: pin,
     crl: "",
+    minCrlNumber: 0,
     // @ts-expect-error verifyCertificate expectedRole must exclude ca
     expectedRole: "ca",
   });
@@ -172,6 +174,7 @@ export function _verifyNegativeTypeContracts(
     rootCert: certPem,
     expectedRootFingerprint: pin,
     crl: "",
+    minCrlNumber: 0,
     // @ts-expect-error verifyCertificate expectedPurpose must be sign | enc only
     expectedPurpose: "encrypt",
   });
@@ -180,6 +183,7 @@ export function _verifyNegativeTypeContracts(
     cert: certPem,
     rootCert: certPem,
     expectedRootFingerprint: pin,
+    minCrlNumber: 0,
   });
   // @ts-expect-error verifyCertificate rejects passing both crl and verifiedCrl (P1)
   void verifyCertificate({
@@ -188,6 +192,50 @@ export function _verifyNegativeTypeContracts(
     expectedRootFingerprint: pin,
     crl: "",
     verifiedCrl: {} as VerifiedCrl,
+    minCrlNumber: 0,
+  });
+  // @ts-expect-error verifyCaCrl requires minCrlNumber (P2)
+  void verifyCaCrl({
+    crl: "",
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+  });
+  void verifyCaCrl({
+    crl: "",
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    // @ts-expect-error verifyCaCrl minCrlNumber must be a number (P2)
+    minCrlNumber: "1",
+  });
+  // @ts-expect-error verifyCertificate(crl) requires minCrlNumber (P2)
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    crl: "",
+  });
+  // @ts-expect-error verifyCertificate(verifiedCrl) requires minCrlNumber (P2)
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    verifiedCrl: {} as VerifiedCrl,
+  });
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    crl: "",
+    // @ts-expect-error verifyCertificate(crl) minCrlNumber must be a number (P2)
+    minCrlNumber: "1",
+  });
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    verifiedCrl: {} as VerifiedCrl,
+    // @ts-expect-error verifyCertificate(verifiedCrl) minCrlNumber must be a number (P2)
+    minCrlNumber: "1",
   });
 
   // Claim schema safety (required anti-substitution / version fields)

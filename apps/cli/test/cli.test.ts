@@ -194,6 +194,129 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
         );
         assert.equal(auditOut.verified, true);
         assert.equal(auditOut.headSeq, 1);
+
+        // --min-crl-number on request send & audit pull (ca.crl has crlNumber=1)
+        const reqMinEq = await runCli(
+          [
+            "request", "send",
+            "--url", baseUrl,
+            "--path", "/payroll/submit",
+            "--badge", join(dir, "badge-unsealed.jws"),
+            "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+            "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+            "--password-env", "DEPUTY_ACTOR_PW",
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--min-crl-number", "1",
+            "--aud", "demo.station.local",
+            "--body", '{"employeeId":"emp-2","amount":100,"period":"2026-W52"}',
+          ],
+          env,
+        );
+        assert.equal((reqMinEq.response as { status: string }).status, "submitted");
+
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "request", "send",
+                "--url", baseUrl,
+                "--path", "/payroll/submit",
+                "--badge", join(dir, "badge-unsealed.jws"),
+                "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+                "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--root-cert", join(pkiDir, "ca.pem"),
+                "--root-pin", rootPin,
+                "--ca-crl", join(pkiDir, "ca.crl"),
+                "--min-crl-number", "2",
+                "--aud", "demo.station.local",
+                "--body", '{"employeeId":"emp-3","amount":100,"period":"2026-W52"}',
+              ],
+              env,
+            ),
+          /CA CRL number 1 is older than required watermark 2/,
+        );
+
+        const auditMinEq = await runCli(
+          [
+            "audit", "pull",
+            "--url", baseUrl,
+            "--key", join(pkiDir, "sheriff-sign.key.json"),
+            "--cert", join(pkiDir, "sheriff-sign.pem"),
+            "--password-env", "DEPUTY_ACTOR_PW",
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--min-crl-number", "1",
+          ],
+          env,
+        );
+        assert.equal(auditMinEq.verified, true);
+        assert.equal(auditMinEq.headSeq, 2);
+
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "audit", "pull",
+                "--url", baseUrl,
+                "--key", join(pkiDir, "sheriff-sign.key.json"),
+                "--cert", join(pkiDir, "sheriff-sign.pem"),
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--root-cert", join(pkiDir, "ca.pem"),
+                "--root-pin", rootPin,
+                "--ca-crl", join(pkiDir, "ca.crl"),
+                "--min-crl-number", "2",
+              ],
+              env,
+            ),
+          /CA CRL number 1 is older than required watermark 2/,
+        );
+
+        for (const badMin of ["-1", "1.5", "2abc", "NaN", "not-a-number", "9007199254740992"]) {
+          await assert.rejects(
+            () =>
+              runCli(
+                [
+                  "request", "send",
+                  "--url", baseUrl,
+                  "--path", "/payroll/submit",
+                  "--badge", join(dir, "badge-unsealed.jws"),
+                  "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+                  "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+                  "--password-env", "DEPUTY_ACTOR_PW",
+                  "--root-cert", join(pkiDir, "ca.pem"),
+                  "--root-pin", rootPin,
+                  "--ca-crl", join(pkiDir, "ca.crl"),
+                  "--min-crl-number", badMin,
+                  "--aud", "demo.station.local",
+                  "--body", '{"employeeId":"emp-3","amount":100,"period":"2026-W52"}',
+                ],
+                env,
+              ),
+            /min-crl-number must be a non-negative safe integer/,
+          );
+          await assert.rejects(
+            () =>
+              runCli(
+                [
+                  "audit", "pull",
+                  "--url", baseUrl,
+                  "--key", join(pkiDir, "sheriff-sign.key.json"),
+                  "--cert", join(pkiDir, "sheriff-sign.pem"),
+                  "--password-env", "DEPUTY_ACTOR_PW",
+                  "--root-cert", join(pkiDir, "ca.pem"),
+                  "--root-pin", rootPin,
+                  "--ca-crl", join(pkiDir, "ca.crl"),
+                  "--min-crl-number", badMin,
+                ],
+                env,
+              ),
+            /min-crl-number must be a non-negative safe integer/,
+          );
+        }
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
         store.close();
@@ -228,6 +351,53 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
         "--action", "doc:sign",
       ]);
       assert.equal(docOk.verified, true);
+
+      const docMinEq = await runCli([
+        "doc", "verify",
+        "--sig", join(dir, "memo.sig"),
+        "--in", docPath,
+        "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+        "--root-cert", join(pkiDir, "ca.pem"),
+        "--root-pin", rootPin,
+        "--ca-crl", join(pkiDir, "ca.crl"),
+        "--min-crl-number", "1",
+        "--action", "doc:sign",
+      ]);
+      assert.equal(docMinEq.verified, true);
+
+      await assert.rejects(
+        () =>
+          runCli([
+            "doc", "verify",
+            "--sig", join(dir, "memo.sig"),
+            "--in", docPath,
+            "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--min-crl-number", "2",
+            "--action", "doc:sign",
+          ]),
+        /CA CRL number 1 is older than required watermark 2/,
+      );
+
+      for (const badMin of ["-1", "1.5", "2abc", "NaN", "not-a-number", "9007199254740992"]) {
+        await assert.rejects(
+          () =>
+            runCli([
+              "doc", "verify",
+              "--sig", join(dir, "memo.sig"),
+              "--in", docPath,
+              "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+              "--root-cert", join(pkiDir, "ca.pem"),
+              "--root-pin", rootPin,
+              "--ca-crl", join(pkiDir, "ca.crl"),
+              "--min-crl-number", badMin,
+              "--action", "doc:sign",
+            ]),
+          /min-crl-number must be a non-negative safe integer/,
+        );
+      }
 
       writeFileSync(docPath, "Approved memo v2");
       await assert.rejects(() =>

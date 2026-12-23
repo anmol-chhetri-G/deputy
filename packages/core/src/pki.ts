@@ -133,7 +133,7 @@ export interface VerifyCaCrlParams {
   readonly crl: X509Crl | string | Uint8Array;
   readonly rootCert: X509Certificate | string | Uint8Array;
   readonly expectedRootFingerprint: string;
-  readonly minCrlNumber?: number;
+  readonly minCrlNumber: number;
   readonly now?: Date;
   readonly clockSkewSeconds?: number;
 }
@@ -160,6 +160,7 @@ export type VerifyCertificateParams = {
   readonly cert: X509Certificate | string | Uint8Array;
   readonly rootCert: X509Certificate | string | Uint8Array;
   readonly expectedRootFingerprint: string;
+  readonly minCrlNumber: number;
   readonly expectedRole?: LeafRole;
   readonly expectedPurpose?: KeyPurpose;
   readonly now?: Date;
@@ -261,6 +262,20 @@ function resolveSkewSeconds(skew?: number): number {
     );
   }
   return val;
+}
+
+function assertMinCrlNumber(minCrlNumber: number): number {
+  if (
+    typeof minCrlNumber !== "number" ||
+    !Number.isSafeInteger(minCrlNumber) ||
+    minCrlNumber < 0
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "minCrlNumber must be a non-negative safe integer",
+    );
+  }
+  return minCrlNumber === 0 ? 0 : minCrlNumber;
 }
 
 function assertLeafRoleAndPurpose(
@@ -1098,6 +1113,7 @@ export async function verifyCaCrl(
 ): Promise<VerifiedCrl> {
   const now = resolveNow(params.now);
   const skew = resolveSkewSeconds(params.clockSkewSeconds);
+  const minCrlNumber = assertMinCrlNumber(params.minCrlNumber);
   const { rootCert, rootPublicKey } = await verifyRootCertificate(
     params.rootCert,
     params.expectedRootFingerprint,
@@ -1142,19 +1158,11 @@ export async function verifyCaCrl(
   );
 
   const crlNumber = decodeCrlNumberExtension(crl);
-  if (params.minCrlNumber !== undefined) {
-    if (!Number.isSafeInteger(params.minCrlNumber) || params.minCrlNumber < 0) {
-      throw new DeputyError(
-        DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-        "minCrlNumber must be a non-negative safe integer",
-      );
-    }
-    if (crlNumber < params.minCrlNumber) {
-      throw new DeputyError(
-        DEPUTY_ERROR_CODES.CRL_ROLLBACK,
-        `CA CRL number ${crlNumber} is older than required watermark ${params.minCrlNumber}`,
-      );
-    }
+  if (crlNumber < minCrlNumber) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.CRL_ROLLBACK,
+      `CA CRL number ${crlNumber} is older than required watermark ${minCrlNumber}`,
+    );
   }
 
   const sigOk = await crl.verify({ publicKey: rootPublicKey }, getWebCrypto());
@@ -1181,7 +1189,8 @@ export async function verifyCaCrl(
 
 /**
  * Verifies an end-entity X.509 certificate fail-closed against the pinned
- * Registry CA root, role-minimal profile, exact `KeyUsage`, and required `ca.crl`.
+ * Registry CA root, role-minimal profile, exact `KeyUsage`, required `ca.crl`,
+ * and `minCrlNumber` rollback watermark.
  */
 export async function verifyCertificate(
   params: VerifyCertificateParams,
@@ -1194,6 +1203,7 @@ export async function verifyCertificate(
       "verifyCertificate requires exactly one of 'crl' or 'verifiedCrl'",
     );
   }
+  const minCrlNumber = assertMinCrlNumber(params.minCrlNumber);
   const now = resolveNow(params.now);
   const skew = resolveSkewSeconds(params.clockSkewSeconds);
   const { rootCert, rootPublicKey } = await verifyRootCertificate(
@@ -1297,6 +1307,7 @@ export async function verifyCertificate(
       crl: params.crl,
       rootCert,
       expectedRootFingerprint: params.expectedRootFingerprint,
+      minCrlNumber,
       now,
       clockSkewSeconds: skew,
     });
@@ -1308,6 +1319,22 @@ export async function verifyCertificate(
     }
   }
   if (params.verifiedCrl !== undefined) {
+    if (
+      typeof params.verifiedCrl.crlNumber !== "number" ||
+      !Number.isSafeInteger(params.verifiedCrl.crlNumber) ||
+      params.verifiedCrl.crlNumber < 1
+    ) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Verified CRL number must be a positive safe integer",
+      );
+    }
+    if (params.verifiedCrl.crlNumber < minCrlNumber) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.CRL_ROLLBACK,
+        `CA CRL number ${params.verifiedCrl.crlNumber} is older than required watermark ${minCrlNumber}`,
+      );
+    }
     if (params.verifiedCrl.revokedSerials.has(serialNumber)) {
       throw new DeputyError(
         DEPUTY_ERROR_CODES.CERT_REVOKED,

@@ -41,7 +41,12 @@ import {
   aesGcmEncrypt,
   aesGcmDecrypt,
 } from "../src/index.ts";
-import type { DeputyErrorCode, VerifyCertificateParams } from "../src/index.ts";
+import type {
+  DeputyErrorCode,
+  VerifiedCrl,
+  VerifyCaCrlParams,
+  VerifyCertificateParams,
+} from "../src/index.ts";
 
 function assertDeputyError(err: unknown, expectedCode: DeputyErrorCode): void {
   assert.ok(err instanceof DeputyError, `expected DeputyError, got ${String(err)}`);
@@ -116,6 +121,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       rootCert: ca.pem,
       expectedRootFingerprint: ca.fingerprint,
       crl: crl.pem,
+      minCrlNumber: 1,
       expectedRole: "sheriff",
       expectedPurpose: "sign",
       now: BASE_NOW,
@@ -137,6 +143,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
       crl: crl.pem,
+      minCrlNumber: 1,
       expectedRole: "deputy",
       expectedPurpose: "enc",
       now: BASE_NOW,
@@ -155,6 +162,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
       crl: crl.pem,
+      minCrlNumber: 1,
       expectedRole: "deputy",
       expectedPurpose: "sign",
       now: BASE_NOW,
@@ -165,6 +173,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
       crl: crl.pem,
+      minCrlNumber: 1,
       expectedRole: "station",
       expectedPurpose: "sign",
       now: BASE_NOW,
@@ -289,6 +298,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: evilCa.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         now: BASE_NOW,
       }),
       (err) => {
@@ -313,6 +323,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         now: BASE_NOW,
       }),
       (err) => {
@@ -328,6 +339,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         expectedRole: "station",
         now: BASE_NOW,
       }),
@@ -357,6 +369,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
       crl: crl.pem,
+      minCrlNumber: 1,
       now: beforeSkewOk,
     });
     await assert.rejects(
@@ -365,6 +378,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         now: beforeSkewFail,
       }),
       (err) => {
@@ -378,6 +392,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         now: afterSkewFail,
       }),
       (err) => {
@@ -418,6 +433,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         now: BASE_NOW,
       }),
       (err) => {
@@ -454,6 +470,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl.pem,
+        minCrlNumber: 1,
         now: BASE_NOW,
       }),
       (err) => {
@@ -499,32 +516,37 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     assert.equal(verifiedCrl1.revokedSerials.has("a"), true);
 
     // Omitting both crl and verifiedCrl, or passing both, fails closed (P1)
-    await assert.rejects(
-      verifyCertificate({
-        cert: leaf.cert,
-        rootCert: ca.cert,
-        expectedRootFingerprint: ca.fingerprint,
-        now: BASE_NOW,
-      } as unknown as VerifyCertificateParams),
-      (err) => {
-        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
-        return true;
-      },
-    );
-    await assert.rejects(
-      verifyCertificate({
-        cert: leaf.cert,
-        rootCert: ca.cert,
-        expectedRootFingerprint: ca.fingerprint,
-        crl: crl1.pem,
-        verifiedCrl: verifiedCrl1,
-        now: BASE_NOW,
-      } as unknown as VerifyCertificateParams),
-      (err) => {
-        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
-        return true;
-      },
-    );
+    // both with and without minCrlNumber
+    for (const extra of [{}, { minCrlNumber: 0 }]) {
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          now: BASE_NOW,
+          ...extra,
+        } as unknown as VerifyCertificateParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          crl: crl1.pem,
+          verifiedCrl: verifiedCrl1,
+          now: BASE_NOW,
+          ...extra,
+        } as unknown as VerifyCertificateParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
 
     // Revoked cert rejected via both raw CRL and pre-verified CRL
     await assert.rejects(
@@ -533,6 +555,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         crl: crl1.pem,
+        minCrlNumber: 1,
         now: BASE_NOW,
       }),
       (err) => {
@@ -546,6 +569,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         verifiedCrl: verifiedCrl1,
+        minCrlNumber: 1,
         now: BASE_NOW,
       }),
       (err) => {
@@ -590,6 +614,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         crl: crl1.crl,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: 0,
         now: new Date(crl1.nextUpdate.getTime() + (CLOCK_SKEW_SECONDS + 2) * 1000),
       }),
       (err) => {
@@ -610,6 +635,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         crl: evilCrl.crl,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: 0,
         now: BASE_NOW,
       }),
       (err) => {
@@ -636,6 +662,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         crl: noNumberCrl,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: 0,
         now: BASE_NOW,
       }),
       (err) => {
@@ -662,6 +689,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         crl: noNextUpdateCrl,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: 0,
         now: BASE_NOW,
       }),
       (err) => {
@@ -697,6 +725,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
           crl: badCrl,
           rootCert: ca.cert,
           expectedRootFingerprint: ca.fingerprint,
+          minCrlNumber: 0,
           now: BASE_NOW,
         }),
         (err) => {
@@ -723,6 +752,263 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     });
     assert.equal(verified128.crlNumber, 128);
     assert.equal(verified128.revokedSerials.has("a"), true);
+  });
+
+  it("enforces required minCrlNumber validation, boundary checks, and rollback protection (P2)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const leafKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const leaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const crl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const crl2 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 2,
+      previousCrl: crl1.crl,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const verifiedCrl1 = await verifyCaCrl({
+      crl: crl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 0,
+      now: BASE_NOW,
+    });
+    const verifiedCrl2 = await verifyCaCrl({
+      crl: crl2.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 2,
+      now: BASE_NOW,
+    });
+
+    // minCrlNumber: 0 (and -0 normalized to 0) accepts valid CRL #1 across all paths
+    for (const floor of [0, -0]) {
+      const okCrl = await verifyCaCrl({
+        crl: crl1.pem,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: floor,
+        now: BASE_NOW,
+      });
+      assert.equal(okCrl.crlNumber, 1);
+      await verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        crl: crl1.pem,
+        minCrlNumber: floor,
+        now: BASE_NOW,
+      });
+      await verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedCrl1,
+        minCrlNumber: floor,
+        now: BASE_NOW,
+      });
+    }
+
+    // Boundary: crlNumber === minCrlNumber passes on verifyCaCrl, raw crl, and verifiedCrl
+    assert.equal(verifiedCrl2.crlNumber, 2);
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      crl: crl2.pem,
+      minCrlNumber: 2,
+      now: BASE_NOW,
+    });
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      verifiedCrl: verifiedCrl2,
+      minCrlNumber: 2,
+      now: BASE_NOW,
+    });
+
+    // Boundary: crlNumber === minCrlNumber - 1 fails with CRL_ROLLBACK on all 3 paths
+    await assert.rejects(
+      verifyCaCrl({
+        crl: crl1.pem,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        minCrlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        crl: crl1.pem,
+        minCrlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedCrl1,
+        minCrlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+
+    // Invalid minCrlNumber values fail closed with INVALID_ARGUMENT on all 3 paths
+    const invalidMinValues: readonly unknown[] = [
+      undefined,
+      null,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      "1",
+    ];
+    for (const badMin of invalidMinValues) {
+      await assert.rejects(
+        verifyCaCrl({
+          crl: crl1.pem,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          minCrlNumber: badMin,
+          now: BASE_NOW,
+        } as unknown as VerifyCaCrlParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          crl: crl1.pem,
+          minCrlNumber: badMin,
+          now: BASE_NOW,
+        } as unknown as VerifyCertificateParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          verifiedCrl: verifiedCrl1,
+          minCrlNumber: badMin,
+          now: BASE_NOW,
+        } as unknown as VerifyCertificateParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+
+    // Malformed verifiedCrl.crlNumber fails closed with INVALID_CRL
+    for (const badCrlNum of [Number.NaN, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const malformedVerifiedCrl = {
+        ...verifiedCrl1,
+        crlNumber: badCrlNum,
+      } as VerifiedCrl;
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          verifiedCrl: malformedVerifiedCrl,
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+
+    // Rollback takes precedence over CERT_REVOKED on both crl and verifiedCrl branches
+    const revokedLeafCrl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      entries: [{ serialNumber: leaf.serialNumber, reason: X509CrlReason.keyCompromise }],
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const verifiedRevokedCrl1 = await verifyCaCrl({
+      crl: revokedLeafCrl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        crl: revokedLeafCrl1.pem,
+        minCrlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedRevokedCrl1,
+        minCrlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
   });
 
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
@@ -793,6 +1079,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
         verifiedCrl,
+        minCrlNumber: 2,
         now: BASE_NOW,
       }),
       (err) => {
@@ -805,6 +1092,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
       verifiedCrl,
+      minCrlNumber: 2,
       expectedRole: "station",
       expectedPurpose: "sign",
       now: BASE_NOW,

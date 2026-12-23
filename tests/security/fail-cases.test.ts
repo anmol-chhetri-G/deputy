@@ -76,6 +76,7 @@ import type {
   EcPublicJwk,
   JwsType,
   KeystoreFile,
+  VerifiedCrl,
 } from "../../packages/core/src/index.ts";
 
 const BASE_NOW = new Date("2026-12-15T12:00:00Z");
@@ -268,8 +269,33 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
       rootCert: f.ca.pem,
       expectedRootFingerprint: f.ca.fingerprint,
       crl: f.cleanCrl.pem,
+      minCrlNumber: 1,
       expectedRole: "sheriff",
       expectedPurpose: "sign",
+      now: BASE_NOW,
+    });
+    const verifiedCleanCrl = await verifyCaCrl({
+      crl: f.cleanCrl.pem,
+      rootCert: f.ca.pem,
+      expectedRootFingerprint: f.ca.fingerprint,
+      minCrlNumber: 0,
+      now: BASE_NOW,
+    });
+    // Boundary & minCrlNumber: 0 positive controls across verifyCaCrl and both verifyCertificate branches
+    await verifyCertificate({
+      cert: f.sheriff.pem,
+      rootCert: f.ca.pem,
+      expectedRootFingerprint: f.ca.fingerprint,
+      crl: f.cleanCrl.pem,
+      minCrlNumber: 0,
+      now: BASE_NOW,
+    });
+    await verifyCertificate({
+      cert: f.sheriff.pem,
+      rootCert: f.ca.pem,
+      expectedRootFingerprint: f.ca.fingerprint,
+      verifiedCrl: verifiedCleanCrl,
+      minCrlNumber: 1,
       now: BASE_NOW,
     });
     const baseline = await verifyJws(validBadgeJws, verifiedSheriff.publicKey, {
@@ -301,6 +327,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
@@ -313,6 +340,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.evilCa.cert,
             expectedRootFingerprint: f.ca.fingerprint,
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.UNTRUSTED_ROOT },
@@ -325,6 +353,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: badPin,
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.UNTRUSTED_ROOT },
@@ -337,6 +366,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint.slice(0, 32),
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
@@ -349,6 +379,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
@@ -361,6 +392,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             expectedRole: "sheriff",
             expectedPurpose: "sign",
             now: BASE_NOW,
@@ -375,6 +407,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
             crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
             expectedRole: "deputy",
             expectedPurpose: "sign",
             now: BASE_NOW,
@@ -388,6 +421,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             cert: f.sheriff.cert,
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
+            minCrlNumber: 0,
             now: BASE_NOW,
           } as unknown as Parameters<typeof verifyCertificate>[0]),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
@@ -400,6 +434,7 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
             crl: f.revokedSheriffCrl.pem,
+            minCrlNumber: 2,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.CERT_REVOKED },
@@ -417,12 +452,102 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
         expect: { code: DEPUTY_ERROR_CODES.CRL_ROLLBACK },
       },
       {
+        name: "verifyCertificate raw crl rolled back below watermark rejected (P2)",
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            crl: f.cleanCrl.pem,
+            minCrlNumber: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CRL_ROLLBACK },
+      },
+      {
+        name: "verifyCertificate verifiedCrl rolled back below watermark rejected (P2)",
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            verifiedCrl: verifiedCleanCrl,
+            minCrlNumber: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CRL_ROLLBACK },
+      },
+      ...[
+        undefined,
+        null,
+        -1,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER + 1,
+        "1",
+      ].flatMap((badMin) => [
+        {
+          name: `verifyCaCrl invalid minCrlNumber=${String(badMin)} rejected (P2)`,
+          run: () =>
+            verifyCaCrl({
+              crl: f.cleanCrl.crl,
+              rootCert: f.ca.cert,
+              expectedRootFingerprint: f.ca.fingerprint,
+              minCrlNumber: badMin,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyCaCrl>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyCertificate(crl) invalid minCrlNumber=${String(badMin)} rejected (P2)`,
+          run: () =>
+            verifyCertificate({
+              cert: f.sheriff.cert,
+              rootCert: f.ca.cert,
+              expectedRootFingerprint: f.ca.fingerprint,
+              crl: f.cleanCrl.pem,
+              minCrlNumber: badMin,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyCertificate>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyCertificate(verifiedCrl) invalid minCrlNumber=${String(badMin)} rejected (P2)`,
+          run: () =>
+            verifyCertificate({
+              cert: f.sheriff.cert,
+              rootCert: f.ca.cert,
+              expectedRootFingerprint: f.ca.fingerprint,
+              verifiedCrl: verifiedCleanCrl,
+              minCrlNumber: badMin,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyCertificate>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+      ]),
+      ...[Number.NaN, 0, 1.5, Number.MAX_SAFE_INTEGER + 1].map((badCrlNum) => ({
+        name: `verifyCertificate malformed verifiedCrl.crlNumber=${String(badCrlNum)} rejected (P2)`,
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            verifiedCrl: { ...verifiedCleanCrl, crlNumber: badCrlNum } as VerifiedCrl,
+            minCrlNumber: 1,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL } as FailureExpectation,
+      })),
+      {
         name: "Expired ca.crl past skew tolerance rejected",
         run: () =>
           verifyCaCrl({
             crl: f.cleanCrl.crl,
             rootCert: f.ca.cert,
             expectedRootFingerprint: f.ca.fingerprint,
+            minCrlNumber: 0,
             now: new Date(f.cleanCrl.nextUpdate.getTime() + (CLOCK_SKEW_SECONDS + 2) * 1000),
           }),
         expect: { code: DEPUTY_ERROR_CODES.CRL_EXPIRED },
@@ -902,6 +1027,7 @@ describe("security fail-cases: hybrid .seal envelopes", () => {
       rootCert: f.ca.cert,
       expectedRootFingerprint: f.ca.fingerprint,
       crl: f.cleanCrl.pem,
+      minCrlNumber: 1,
       expectedRole: "deputy",
       expectedPurpose: "enc",
       now: BASE_NOW,
