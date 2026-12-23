@@ -162,6 +162,7 @@ describe("Tier 1 end-to-end core protocol flow", () => {
       minCrlNumber: 1,
       now: NOW,
     });
+    assert.equal(verifiedCaCrl1.rootFingerprint, ca.fingerprint);
     const challenge = await issueChallenge({
       stationPrivateKey: stationKey.privateKey,
       stationKid: stationCert.kid,
@@ -404,5 +405,48 @@ describe("Tier 1 end-to-end core protocol flow", () => {
       now: NOW,
     });
     assert.equal(verifiedNew.kid, rotated.cert.kid);
+
+    // P3: stale VerifiedCrl and same-DN wrong-root VerifiedCrl fail closed
+    await assert.rejects(
+      verifyCertificate({
+        cert: rotated.cert.pem,
+        rootCert: ca.pem,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedCaCrl2,
+        minCrlNumber: 2,
+        now: new Date(verifiedCaCrl2.nextUpdate.getTime() + 60_000),
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.CRL_EXPIRED,
+    );
+    const sameDnKeys = await generateSigningKeyPair();
+    const sameDnCa = await createRootCa({
+      commonName: "Deputy Root CA",
+      keyPair: sameDnKeys,
+      now: NOW,
+    });
+    const sameDnCrl = await issueCaCrl({
+      caCert: sameDnCa.cert,
+      caPrivateKey: sameDnKeys.privateKey,
+      crlNumber: 2,
+      now: NOW,
+    });
+    const verifiedSameDnCrl = await verifyCaCrl({
+      crl: sameDnCrl.pem,
+      rootCert: sameDnCa.pem,
+      expectedRootFingerprint: sameDnCa.fingerprint,
+      minCrlNumber: 2,
+      now: NOW,
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: rotated.cert.pem,
+        rootCert: ca.pem,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedSameDnCrl,
+        minCrlNumber: 2,
+        now: NOW,
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.INVALID_CRL,
+    );
   });
 });

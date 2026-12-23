@@ -56,6 +56,7 @@ export function _verifyNegativeTypeContracts(
   certPem: string,
   pin: string,
   ks: KeystoreFile,
+  vcrl: VerifiedCrl,
   err: DeputyError,
 ): void {
   // Protocol version literal & constant immutability
@@ -237,6 +238,17 @@ export function _verifyNegativeTypeContracts(
     // @ts-expect-error verifyCertificate(verifiedCrl) minCrlNumber must be a number (P2)
     minCrlNumber: "1",
   });
+  // @ts-expect-error VerifiedCrl.rootFingerprint must remain readonly (P3)
+  vcrl.rootFingerprint = pin;
+  // @ts-expect-error VerifiedCrl must require rootFingerprint (P3)
+  const _missingRootFp: VerifiedCrl = {
+    crl: vcrl.crl,
+    crlNumber: vcrl.crlNumber,
+    thisUpdate: vcrl.thisUpdate,
+    nextUpdate: vcrl.nextUpdate,
+    revokedSerials: vcrl.revokedSerials,
+  };
+  void _missingRootFp;
 
   // Claim schema safety (required anti-substitution / version fields)
   // @ts-expect-error BadgeClaims requires single aud string

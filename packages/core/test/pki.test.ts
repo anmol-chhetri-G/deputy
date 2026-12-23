@@ -1011,6 +1011,435 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     );
   });
 
+  it("re-validates VerifiedCrl freshness, issuer/AKI, rootFingerprint, and structure (P3)", async () => {
+    const earlierNow = new Date(BASE_NOW.getTime() - 86_400_000);
+    const caKeys = await generateSigningKeyPair();
+    const sameDnKeys = await generateSigningKeyPair();
+    const otherKeys = await generateSigningKeyPair();
+    const leafKeys = await generateSigningKeyPair();
+
+    const ca = await createRootCa({
+      commonName: "Shared Root CA",
+      keyPair: caKeys,
+      now: earlierNow,
+    });
+    const sameDnCa = await createRootCa({
+      commonName: "Shared Root CA",
+      keyPair: sameDnKeys,
+      now: earlierNow,
+    });
+    const otherCa = await createRootCa({
+      commonName: "Different Root CA",
+      keyPair: otherKeys,
+      now: earlierNow,
+    });
+    const leaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      validDays: 30,
+      now: earlierNow,
+    });
+    const crl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const verifiedCrl = await verifyCaCrl({
+      crl: crl.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    assert.match(verifiedCrl.rootFingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(verifiedCrl.rootFingerprint, ca.fingerprint);
+
+    // Mixed-case valid rootFingerprint matches pinned lowercase fingerprint
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      verifiedCrl: {
+        ...verifiedCrl,
+        rootFingerprint: ca.fingerprint.toUpperCase(),
+      },
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+
+    // Skew boundary pass: thisUpdate - (skew - 1)s and nextUpdate + (skew - 1)s
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      verifiedCrl,
+      minCrlNumber: 1,
+      now: new Date(crl.thisUpdate.getTime() - (CLOCK_SKEW_SECONDS - 1) * 1000),
+    });
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      verifiedCrl,
+      minCrlNumber: 1,
+      now: new Date(crl.nextUpdate.getTime() + (CLOCK_SKEW_SECONDS - 1) * 1000),
+    });
+
+    // Expired verifiedCrl rejected with CRL_EXPIRED
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl,
+        minCrlNumber: 1,
+        now: new Date(crl.nextUpdate.getTime() + (CLOCK_SKEW_SECONDS + 2) * 1000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_EXPIRED);
+        return true;
+      },
+    );
+
+    // Custom clockSkewSeconds tightens accepted expiry window
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl,
+        minCrlNumber: 1,
+        clockSkewSeconds: 5,
+        now: new Date(crl.nextUpdate.getTime() + 6_000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_EXPIRED);
+        return true;
+      },
+    );
+
+    // Not-yet-valid verifiedCrl rejected with INVALID_CRL
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl,
+        minCrlNumber: 1,
+        now: new Date(crl.thisUpdate.getTime() - (CLOCK_SKEW_SECONDS + 2) * 1000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Tampered outer thisUpdate/nextUpdate mismatching embedded crl rejected
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: {
+          ...verifiedCrl,
+          thisUpdate: new Date(crl.thisUpdate.getTime() + 1000),
+        },
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: {
+          ...verifiedCrl,
+          nextUpdate: new Date(crl.nextUpdate.getTime() + 86_400_000),
+        },
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // nextUpdate <= thisUpdate rejected with INVALID_CRL
+    const caSki = ca.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const sameDnSki = sameDnCa.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const invertedCrl = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: BASE_NOW,
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: {
+          crl: invertedCrl,
+          crlNumber: 1,
+          thisUpdate: invertedCrl.thisUpdate,
+          nextUpdate: invertedCrl.nextUpdate!,
+          revokedSerials: new Set(),
+          rootFingerprint: ca.fingerprint,
+        },
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Wrong-root verifiedCrl (different DN) rejected
+    const otherCrl = await issueCaCrl({
+      caCert: otherCa.cert,
+      caPrivateKey: otherKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const verifiedOtherCrl = await verifyCaCrl({
+      crl: otherCrl.pem,
+      rootCert: otherCa.cert,
+      expectedRootFingerprint: otherCa.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedOtherCrl,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Same-DN, different-rootFingerprint verifiedCrl rejected even with identical subject/issuer DN
+    const sameDnCrl = await issueCaCrl({
+      caCert: sameDnCa.cert,
+      caPrivateKey: sameDnKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const verifiedSameDnCrl = await verifyCaCrl({
+      crl: sameDnCrl.pem,
+      rootCert: sameDnCa.cert,
+      expectedRootFingerprint: sameDnCa.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    assert.equal(
+      sameDnCrl.crl.issuerName.toString(),
+      ca.cert.subjectName.toString(),
+    );
+    assert.notEqual(verifiedSameDnCrl.rootFingerprint, ca.fingerprint);
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: verifiedSameDnCrl,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Isolated issuerName mismatch (matching rootFingerprint and AKI) rejected
+    const wrongIssuerCrl = await X509CrlGenerator.create(
+      {
+        issuer: otherCa.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: {
+          crl: wrongIssuerCrl,
+          crlNumber: 1,
+          thisUpdate: wrongIssuerCrl.thisUpdate,
+          nextUpdate: wrongIssuerCrl.nextUpdate!,
+          revokedSerials: new Set(),
+          rootFingerprint: ca.fingerprint,
+        },
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Isolated AKI mismatch and missing AKI (matching rootFingerprint and issuerName) rejected
+    const wrongAkiCrl = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(sameDnSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    const missingAkiCrl = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    for (const badAkiCrl of [wrongAkiCrl, missingAkiCrl]) {
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          verifiedCrl: {
+            crl: badAkiCrl,
+            crlNumber: 1,
+            thisUpdate: badAkiCrl.thisUpdate,
+            nextUpdate: badAkiCrl.nextUpdate!,
+            revokedSerials: new Set(),
+            rootFingerprint: ca.fingerprint,
+          },
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+
+    // Missing/empty/wrong-length/non-hex/mismatched rootFingerprint rejected
+    const badPins: readonly unknown[] = [
+      undefined,
+      "",
+      ca.fingerprint.slice(0, 32),
+      "z".repeat(64),
+      otherCa.fingerprint,
+    ];
+    for (const badPin of badPins) {
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          verifiedCrl: { ...verifiedCrl, rootFingerprint: badPin } as unknown as VerifiedCrl,
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+
+    // Missing / malformed VerifiedCrl object and fields rejected
+    const noNextUpdateCrl = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    const malformedCases: readonly unknown[] = [
+      null,
+      { ...verifiedCrl, crl: undefined },
+      { ...verifiedCrl, crl: "not-a-crl" },
+      { ...verifiedCrl, crl: noNextUpdateCrl },
+      { ...verifiedCrl, thisUpdate: undefined },
+      { ...verifiedCrl, thisUpdate: "2026-12-01T00:00:00Z" },
+      { ...verifiedCrl, thisUpdate: new Date(Number.NaN) },
+      { ...verifiedCrl, nextUpdate: undefined },
+      { ...verifiedCrl, nextUpdate: "2026-12-08T00:00:00Z" },
+      { ...verifiedCrl, nextUpdate: new Date(Number.NaN) },
+      { ...verifiedCrl, revokedSerials: undefined },
+      { ...verifiedCrl, revokedSerials: [] },
+    ];
+    for (const malformed of malformedCases) {
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: ca.fingerprint,
+          verifiedCrl: malformed as VerifiedCrl,
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+  });
+
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
     const caKeys = await generateSigningKeyPair();
     const oldKeys = await generateSigningKeyPair();

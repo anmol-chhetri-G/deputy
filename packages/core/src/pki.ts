@@ -144,6 +144,7 @@ export interface VerifiedCrl {
   readonly thisUpdate: Date;
   readonly nextUpdate: Date;
   readonly revokedSerials: ReadonlySet<string>;
+  readonly rootFingerprint: string;
 }
 
 type VerifyCertificateCrlInput =
@@ -619,6 +620,98 @@ function assertIssuerKeyIdMatches(
   }
 }
 
+function isValidDate(value: unknown): value is Date {
+  return value instanceof Date && Number.isFinite(value.getTime());
+}
+
+function assertVerifiedCrlFreshAndBound(
+  verifiedCrl: VerifiedCrl,
+  rootCert: X509Certificate,
+  rootFingerprint: string,
+  now: Date,
+  skewSeconds: number,
+): void {
+  if (verifiedCrl === null || typeof verifiedCrl !== "object") {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL must be an object",
+    );
+  }
+  if (!(verifiedCrl.crl instanceof X509Crl)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL must contain a parsed X509Crl instance",
+    );
+  }
+  if (typeof verifiedCrl.rootFingerprint !== "string") {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL rootFingerprint must be a 64-char SHA-256 hex string",
+    );
+  }
+  const vcrlPin = verifiedCrl.rootFingerprint.toLowerCase();
+  if (vcrlPin.length !== 64 || !HEX_RE.test(vcrlPin)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL rootFingerprint must be a 64-char SHA-256 hex string",
+    );
+  }
+  if (
+    !isValidDate(verifiedCrl.crl.thisUpdate) ||
+    !isValidDate(verifiedCrl.crl.nextUpdate) ||
+    !isValidDate(verifiedCrl.thisUpdate) ||
+    !isValidDate(verifiedCrl.nextUpdate)
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL must carry valid thisUpdate and nextUpdate dates",
+    );
+  }
+  if (
+    verifiedCrl.thisUpdate.getTime() !== verifiedCrl.crl.thisUpdate.getTime() ||
+    verifiedCrl.nextUpdate.getTime() !== verifiedCrl.crl.nextUpdate.getTime()
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL dates do not match embedded X509Crl dates",
+    );
+  }
+  if (!(verifiedCrl.revokedSerials instanceof Set)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL revokedSerials must be a Set",
+    );
+  }
+  if (!constantTimeEqualString(vcrlPin, rootFingerprint)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Verified CRL rootFingerprint does not match pinned root CA",
+    );
+  }
+  if (verifiedCrl.crl.issuerName.toString() !== rootCert.subjectName.toString()) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "CA CRL issuer does not match pinned root CA subject",
+    );
+  }
+  assertIssuerKeyIdMatches(
+    verifiedCrl.crl,
+    rootCert,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "CA CRL",
+  );
+  assertValidityWindow(
+    verifiedCrl.crl.thisUpdate,
+    verifiedCrl.crl.nextUpdate,
+    now,
+    skewSeconds,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    DEPUTY_ERROR_CODES.CRL_EXPIRED,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "CA CRL",
+  );
+}
+
 function encodeX509CrlPem(crl: X509Crl): string {
   // @peculiar/x509 emits "BEGIN CRL"; RFC 7468 / OpenSSL require "BEGIN X509 CRL"
   const b64 = bytesToBase64(new Uint8Array(crl.rawData));
@@ -678,7 +771,11 @@ async function verifyRootCertificate(
   expectedRootFingerprint: string,
   now: Date,
   skewSeconds: number,
-): Promise<{ rootCert: X509Certificate; rootPublicKey: CryptoKey }> {
+): Promise<{
+  rootCert: X509Certificate;
+  rootPublicKey: CryptoKey;
+  rootFingerprint: string;
+}> {
   const normalizedPin = expectedRootFingerprint.toLowerCase();
   if (normalizedPin.length !== 64 || !HEX_RE.test(normalizedPin)) {
     throw new DeputyError(
@@ -766,7 +863,7 @@ async function verifyRootCertificate(
       "Root CA self-signature verification failed",
     );
   }
-  return { rootCert, rootPublicKey };
+  return { rootCert, rootPublicKey, rootFingerprint: actualPin };
 }
 
 function assertIssuingCaCert(
@@ -1114,7 +1211,7 @@ export async function verifyCaCrl(
   const now = resolveNow(params.now);
   const skew = resolveSkewSeconds(params.clockSkewSeconds);
   const minCrlNumber = assertMinCrlNumber(params.minCrlNumber);
-  const { rootCert, rootPublicKey } = await verifyRootCertificate(
+  const { rootCert, rootPublicKey, rootFingerprint } = await verifyRootCertificate(
     params.rootCert,
     params.expectedRootFingerprint,
     now,
@@ -1184,6 +1281,7 @@ export async function verifyCaCrl(
     thisUpdate: crl.thisUpdate,
     nextUpdate: crl.nextUpdate,
     revokedSerials,
+    rootFingerprint,
   };
 }
 
@@ -1206,7 +1304,7 @@ export async function verifyCertificate(
   const minCrlNumber = assertMinCrlNumber(params.minCrlNumber);
   const now = resolveNow(params.now);
   const skew = resolveSkewSeconds(params.clockSkewSeconds);
-  const { rootCert, rootPublicKey } = await verifyRootCertificate(
+  const { rootCert, rootPublicKey, rootFingerprint } = await verifyRootCertificate(
     params.rootCert,
     params.expectedRootFingerprint,
     now,
@@ -1319,6 +1417,13 @@ export async function verifyCertificate(
     }
   }
   if (params.verifiedCrl !== undefined) {
+    assertVerifiedCrlFreshAndBound(
+      params.verifiedCrl,
+      rootCert,
+      rootFingerprint,
+      now,
+      skew,
+    );
     if (
       typeof params.verifiedCrl.crlNumber !== "number" ||
       !Number.isSafeInteger(params.verifiedCrl.crlNumber) ||
