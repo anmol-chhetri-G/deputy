@@ -88,17 +88,13 @@ function parseCrlReason(reason?: string): X509CrlReason {
   }
 }
 
-async function verifyOptionalCaCrl(opts: {
-  caCrlPath?: string;
+async function verifyRequiredCaCrl(opts: {
+  caCrlPath: string;
   rootCertPem: string;
   rootPin: string;
 }) {
-  const caCrlPem = readOptionalText(opts.caCrlPath);
-  if (!caCrlPem) {
-    return undefined;
-  }
   return verifyCaCrl({
-    crl: caCrlPem,
+    crl: readFileSync(opts.caCrlPath, "utf8"),
     rootCert: opts.rootCertPem,
     expectedRootFingerprint: opts.rootPin,
   });
@@ -486,7 +482,7 @@ export function buildCli(): Command {
     .option("--password-env <var>")
     .requiredOption("--root-cert <file>", "Pinned root CA certificate PEM")
     .requiredOption("--root-pin <hex>", "Pinned root CA SHA-256 hex fingerprint")
-    .option("--ca-crl <file>", "Static ca.crl PEM")
+    .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
     .requiredOption("--aud <station>", "Expected Station audience")
     .requiredOption("--body <json>", "JSON request body string")
     .action(async (opts) => {
@@ -495,7 +491,7 @@ export function buildCli(): Command {
       const deputyCertPem = readFileSync(opts.deputyCert, "utf8");
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
       const badgeJws = readFileSync(opts.badge, "utf8").trim();
-      const verifiedCaCrl = await verifyOptionalCaCrl({
+      const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
         rootCertPem,
         rootPin: opts.rootPin,
@@ -610,13 +606,13 @@ export function buildCli(): Command {
     .requiredOption("--deputy-cert <file>")
     .requiredOption("--root-cert <file>")
     .requiredOption("--root-pin <hex>")
-    .option("--ca-crl <file>")
+    .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
     .option("--sheriff-kid <kid>")
     .option("--badge-jti <jti>")
     .option("--action <action>")
     .action(async (opts) => {
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
-      const verifiedCaCrl = await verifyOptionalCaCrl({
+      const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
         rootCertPem,
         rootPin: opts.rootPin,
@@ -706,7 +702,7 @@ export function buildCli(): Command {
     .option("--password-env <var>")
     .requiredOption("--root-cert <file>")
     .requiredOption("--root-pin <hex>")
-    .option("--ca-crl <file>")
+    .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
     .option("--after-seq <n>", "Pull receipts after sequence number", "0")
     .option("--pinned-seq <n>")
     .option("--pinned-hash <hash>")
@@ -716,7 +712,7 @@ export function buildCli(): Command {
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
       const afterSeq = parseNonNegInt(opts.afterSeq, "after-seq");
-      const verifiedCaCrl = await verifyOptionalCaCrl({
+      const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
         rootCertPem,
         rootPin: opts.rootPin,

@@ -113,6 +113,7 @@ describe("@deputy/demo-station endpoints", () => {
         cert: base64ToBytes(hdr.x5c![0]!),
         rootCert: ca.pem,
         expectedRootFingerprint: ca.fingerprint,
+        crl: caCrl.pem,
         expectedRole: "station",
         expectedPurpose: "sign",
         now,

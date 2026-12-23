@@ -16,7 +16,6 @@ import {
   verifyCertificate,
   verifyDocument,
 } from "@deputy/core";
-import type { VerifiedCrl } from "@deputy/core";
 import { StationError, createStation } from "@deputy/station-sdk";
 import type { StationConfig, StationInstance } from "@deputy/station-sdk";
 
@@ -148,16 +147,16 @@ export function createDemoStationApp(config: DemoStationConfig): DemoStation {
 
       const now = getNow();
       const caCrlPem = await config.getCaCrlPem();
-      let verifiedCrl: VerifiedCrl | undefined;
-      if (caCrlPem) {
-        verifiedCrl = await verifyCaCrl({
-          crl: caCrlPem,
-          rootCert: config.rootCertPem,
-          expectedRootFingerprint: config.pinnedRootFingerprint,
-          minCrlNumber: config.store.getCrlWatermark("ca"),
-          now,
-        });
+      if (!caCrlPem) {
+        throw new StationError("INVALID_CRL", 403, "Station ca.crl is unavailable");
       }
+      const verifiedCrl = await verifyCaCrl({
+        crl: caCrlPem,
+        rootCert: config.rootCertPem,
+        expectedRootFingerprint: config.pinnedRootFingerprint,
+        minCrlNumber: config.store.getCrlWatermark("ca"),
+        now,
+      });
       const signerCert = await verifyCertificate({
         cert: deputyCertPem,
         rootCert: config.rootCertPem,

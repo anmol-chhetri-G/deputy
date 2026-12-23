@@ -169,6 +169,7 @@ async function setupStationHarness(options?: {
       cert: base64ToBytes(hdr.x5c![0]!),
       rootCert: ca.pem,
       expectedRootFingerprint: ca.fingerprint,
+      crl: activeCaCrlPem!,
       expectedRole: "station",
       expectedPurpose: "sign",
       now: currentNow,
@@ -366,6 +367,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
             cert: h.stationCert.pem,
             rootCert: h.ca.pem,
             expectedRootFingerprint: h.ca.fingerprint,
+            crl: h.caCrl2.pem,
             now: h.getNow(),
           })
         ).publicKey,
@@ -718,6 +720,7 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
           cert: h.stationCert.pem,
           rootCert: h.ca.pem,
           expectedRootFingerprint: h.ca.fingerprint,
+          crl: h.caCrl2.pem,
           now,
         })
       ).publicKey;

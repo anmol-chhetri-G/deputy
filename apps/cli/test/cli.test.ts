@@ -238,6 +238,7 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
           "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
           "--root-cert", join(pkiDir, "ca.pem"),
           "--root-pin", rootPin,
+          "--ca-crl", join(pkiDir, "ca.crl"),
         ]),
       );
 

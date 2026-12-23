@@ -41,7 +41,7 @@ import {
   aesGcmEncrypt,
   aesGcmDecrypt,
 } from "../src/index.ts";
-import type { DeputyErrorCode } from "../src/index.ts";
+import type { DeputyErrorCode, VerifyCertificateParams } from "../src/index.ts";
 
 function assertDeputyError(err: unknown, expectedCode: DeputyErrorCode): void {
   assert.ok(err instanceof DeputyError, `expected DeputyError, got ${String(err)}`);
@@ -136,6 +136,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       cert: deputyEnc.cert,
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
+      crl: crl.pem,
       expectedRole: "deputy",
       expectedPurpose: "enc",
       now: BASE_NOW,
@@ -153,6 +154,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       cert: deputySign.pem,
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
+      crl: crl.pem,
       expectedRole: "deputy",
       expectedPurpose: "sign",
       now: BASE_NOW,
@@ -162,6 +164,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       cert: station.pem,
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
+      crl: crl.pem,
       expectedRole: "station",
       expectedPurpose: "sign",
       now: BASE_NOW,
@@ -271,6 +274,13 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       validDays: 10,
       now: BASE_NOW,
     });
+    const crl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 30,
+      now: BASE_NOW,
+    });
 
     // Wrong root pin
     await assert.rejects(
@@ -278,6 +288,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: validLeaf.cert,
         rootCert: evilCa.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         now: BASE_NOW,
       }),
       (err) => {
@@ -301,6 +312,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: forgedLeaf.cert,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         now: BASE_NOW,
       }),
       (err) => {
@@ -315,6 +327,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: validLeaf.cert,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         expectedRole: "station",
         now: BASE_NOW,
       }),
@@ -343,6 +356,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       cert: validLeaf.cert,
       rootCert: ca.cert,
       expectedRootFingerprint: ca.fingerprint,
+      crl: crl.pem,
       now: beforeSkewOk,
     });
     await assert.rejects(
@@ -350,6 +364,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: validLeaf.cert,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         now: beforeSkewFail,
       }),
       (err) => {
@@ -362,6 +377,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: validLeaf.cert,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         now: afterSkewFail,
       }),
       (err) => {
@@ -401,6 +417,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: subCaCert,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         now: BASE_NOW,
       }),
       (err) => {
@@ -436,6 +453,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         cert: extraKuCert,
         rootCert: ca.cert,
         expectedRootFingerprint: ca.fingerprint,
+        crl: crl.pem,
         now: BASE_NOW,
       }),
       (err) => {
@@ -479,6 +497,34 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
       now: BASE_NOW,
     });
     assert.equal(verifiedCrl1.revokedSerials.has("a"), true);
+
+    // Omitting both crl and verifiedCrl, or passing both, fails closed (P1)
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        now: BASE_NOW,
+      } as unknown as VerifyCertificateParams),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyCertificate({
+        cert: leaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        crl: crl1.pem,
+        verifiedCrl: verifiedCrl1,
+        now: BASE_NOW,
+      } as unknown as VerifyCertificateParams),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
 
     // Revoked cert rejected via both raw CRL and pre-verified CRL
     await assert.rejects(

@@ -73,8 +73,6 @@ export interface StationConfig {
   readonly getBadgeCrlJws: (
     sheriffKid: string,
   ) => string | undefined | Promise<string | undefined>;
-  /** Defaults to `true` (fail closed if static CRL files are missing). */
-  readonly requireCaCrl?: boolean;
   readonly requireBadgeCrl?: boolean;
   readonly challengeCacheOptions?: ChallengeCacheOptions;
   readonly maxJsonBodyBytes?: string | number;
@@ -188,18 +186,14 @@ function parseOuterRequestBody(body: unknown): {
 export function createStation(config: StationConfig): StationInstance {
   const challengeCache = new ChallengeCache(config.challengeCacheOptions);
   const stationCertDerB64 = bytesToBase64(config.stationCertRawDer);
-  const requireCaCrl = config.requireCaCrl ?? true;
   const requireBadgeCrl = config.requireBadgeCrl ?? true;
   const getNow = config.now ?? (() => new Date());
   const challengeTtlSeconds = Math.ceil(challengeCache.ttlMs / 1000);
 
-  const loadVerifiedCaCrl = async (now: Date): Promise<VerifiedCrl | undefined> => {
+  const loadVerifiedCaCrl = async (now: Date): Promise<VerifiedCrl> => {
     const caCrlPem = await config.getCaCrlPem();
     if (!caCrlPem) {
-      if (requireCaCrl) {
-        throw new StationError("INVALID_CRL", 403, "Station ca.crl is unavailable");
-      }
-      return undefined;
+      throw new StationError("INVALID_CRL", 403, "Station ca.crl is unavailable");
     }
     const minCrlNumber = config.store.getCrlWatermark("ca");
     return verifyCaCrl({
@@ -499,7 +493,7 @@ export function createStation(config: StationConfig): StationInstance {
           method: req.method.toUpperCase(),
           path: requestPath,
           bodySha256: verifiedReq.bodySha256,
-          caCrlNumber: caCrl?.crlNumber,
+          caCrlNumber: caCrl.crlNumber,
           bcrlVersion: verifiedBcrl?.version,
           now,
         });

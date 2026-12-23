@@ -38,6 +38,7 @@ import type {
   JwsProtectedHeader,
   KeystoreFile,
   PoPTranscriptClaims,
+  VerifiedCrl,
   UseReceiptClaims,
 } from "../../packages/core/src/index.ts";
 
@@ -162,6 +163,7 @@ export function _verifyNegativeTypeContracts(
     cert: certPem,
     rootCert: certPem,
     expectedRootFingerprint: pin,
+    crl: "",
     // @ts-expect-error verifyCertificate expectedRole must exclude ca
     expectedRole: "ca",
   });
@@ -169,8 +171,23 @@ export function _verifyNegativeTypeContracts(
     cert: certPem,
     rootCert: certPem,
     expectedRootFingerprint: pin,
+    crl: "",
     // @ts-expect-error verifyCertificate expectedPurpose must be sign | enc only
     expectedPurpose: "encrypt",
+  });
+  // @ts-expect-error verifyCertificate requires crl or verifiedCrl (P1)
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+  });
+  // @ts-expect-error verifyCertificate rejects passing both crl and verifiedCrl (P1)
+  void verifyCertificate({
+    cert: certPem,
+    rootCert: certPem,
+    expectedRootFingerprint: pin,
+    crl: "",
+    verifiedCrl: {} as VerifiedCrl,
   });
 
   // Claim schema safety (required anti-substitution / version fields)

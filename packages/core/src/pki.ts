@@ -146,17 +146,25 @@ export interface VerifiedCrl {
   readonly revokedSerials: ReadonlySet<string>;
 }
 
-export interface VerifyCertificateParams {
+type VerifyCertificateCrlInput =
+  | {
+      readonly crl: X509Crl | string | Uint8Array;
+      readonly verifiedCrl?: never;
+    }
+  | {
+      readonly crl?: never;
+      readonly verifiedCrl: VerifiedCrl;
+    };
+
+export type VerifyCertificateParams = {
   readonly cert: X509Certificate | string | Uint8Array;
   readonly rootCert: X509Certificate | string | Uint8Array;
   readonly expectedRootFingerprint: string;
-  readonly crl?: X509Crl | string | Uint8Array;
-  readonly verifiedCrl?: VerifiedCrl;
   readonly expectedRole?: LeafRole;
   readonly expectedPurpose?: KeyPurpose;
   readonly now?: Date;
   readonly clockSkewSeconds?: number;
-}
+} & VerifyCertificateCrlInput;
 
 export interface VerifiedIdentity {
   readonly cert: X509Certificate;
@@ -1173,11 +1181,19 @@ export async function verifyCaCrl(
 
 /**
  * Verifies an end-entity X.509 certificate fail-closed against the pinned
- * Registry CA root, role-minimal profile, exact `KeyUsage`, and optional `ca.crl`.
+ * Registry CA root, role-minimal profile, exact `KeyUsage`, and required `ca.crl`.
  */
 export async function verifyCertificate(
   params: VerifyCertificateParams,
 ): Promise<VerifiedIdentity> {
+  const hasCrl = params.crl !== undefined;
+  const hasVerifiedCrl = params.verifiedCrl !== undefined;
+  if (hasCrl === hasVerifiedCrl) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "verifyCertificate requires exactly one of 'crl' or 'verifiedCrl'",
+    );
+  }
   const now = resolveNow(params.now);
   const skew = resolveSkewSeconds(params.clockSkewSeconds);
   const { rootCert, rootPublicKey } = await verifyRootCertificate(
