@@ -1293,11 +1293,12 @@ describe("security fail-cases: badges & BCRL", () => {
         await issueBadgeCrl({
           sheriffPrivateKey: f.attackerKeys.privateKey,
           sheriffKid: f.attacker.kid,
-          version: 9,
+          version: 1,
           now: BASE_NOW,
         })
       ).jws,
       sheriffPublicKey: f.attackerKeys.publicKey,
+      minVersion: 1,
       now: BASE_NOW,
     });
 
@@ -1534,6 +1535,64 @@ describe("security fail-cases: badges & BCRL", () => {
         expect: { code: DEPUTY_ERROR_CODES.BADGE_REVOKED },
       },
       {
+        name: "issueBadgeCrl version > 1 without previousBcrl rejected (N4)",
+        run: () =>
+          issueBadgeCrl({
+            sheriffPrivateKey: f.sheriffKeys.privateKey,
+            sheriffKid: f.sheriff.kid,
+            version: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "issueBadgeCrl tampered previousBcrl (Set.prototype.delete.call) rejected (N4)",
+        run: () =>
+          issueBadgeCrl({
+            sheriffPrivateKey: f.sheriffKeys.privateKey,
+            sheriffKid: f.sheriff.kid,
+            version: 3,
+            previousBcrl: { ...verifiedBcrl2, revokedJtis: shrunkBcrlSet },
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "issueBadgeCrl tampered previousBcrl (spoofed size getter) rejected (N4)",
+        run: () =>
+          issueBadgeCrl({
+            sheriffPrivateKey: f.sheriffKeys.privateKey,
+            sheriffKid: f.sheriff.kid,
+            version: 3,
+            previousBcrl: { ...verifiedBcrl2, revokedJtis: spoofedSizeBcrlSet },
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadgeCrl missing minVersion rejected (N5)",
+        run: () =>
+          verifyBadgeCrl({
+            bcrlJws: bcrl1.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof verifyBadgeCrl>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      ...[-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, "1"].map(
+        (badMin) => ({
+          name: `verifyBadgeCrl invalid minVersion=${String(badMin)} rejected (N5)`,
+          run: () =>
+            verifyBadgeCrl({
+              bcrlJws: bcrl1.jws,
+              sheriffPublicKey: f.sheriffKeys.publicKey,
+              minVersion: badMin,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyBadgeCrl>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        }),
+      ),
+      {
         name: "rolled-back BCRL version below watermark rejected",
         run: () =>
           verifyBadgeCrl({
@@ -1550,11 +1609,17 @@ describe("security fail-cases: badges & BCRL", () => {
           verifyBadgeCrl({
             bcrlJws: bcrl2.jws,
             sheriffPublicKey: f.sheriffKeys.publicKey,
+            minVersion: 2,
             now: new Date((nowSec + 3600 + CLOCK_SKEW_SECONDS + 2) * 1000),
           }),
         expect: { code: DEPUTY_ERROR_CODES.BCRL_EXPIRED },
       },
     ];
+
+    // N5: returned verifiedBcrl.revokedJtis blocks direct mutation
+    assert.throws(() => (verifiedBcrl2.revokedJtis as Set<string>).add("x"), TypeError);
+    assert.throws(() => (verifiedBcrl2.revokedJtis as Set<string>).delete(badge.claims.jti), TypeError);
+    assert.throws(() => (verifiedBcrl2.revokedJtis as Set<string>).clear(), TypeError);
 
     for (const c of cases) {
       await t.test(c.name, () => expectDeputyFailure(c.name, c.run, c.expect));

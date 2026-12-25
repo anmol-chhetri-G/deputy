@@ -323,7 +323,25 @@ describe("Tier 1 end-to-end core protocol flow", () => {
     });
     assert.equal(verifiedDoc.docSha256, docSig.docSha256);
 
-    // 7. Recall Badge via BCRL v2 -> rejected
+    // 7. Recall Badge via BCRL v2 -> rejected (N4/N5 negative checks first)
+    await assert.rejects(
+      issueBadgeCrl({
+        sheriffPrivateKey: sheriffKey.privateKey,
+        sheriffKid: sheriffCert.kid,
+        version: 2,
+        now: NOW,
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.INVALID_BCRL,
+    );
+    await assert.rejects(
+      verifyBadgeCrl({
+        bcrlJws: bcrl1.jws,
+        sheriffPublicKey: verifiedSheriffCert.publicKey,
+        minVersion: 2,
+        now: NOW,
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.BCRL_ROLLBACK,
+    );
     const bcrl2 = await issueBadgeCrl({
       sheriffPrivateKey: sheriffKey.privateKey,
       sheriffKid: sheriffCert.kid,

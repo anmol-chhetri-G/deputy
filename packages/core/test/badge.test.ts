@@ -18,8 +18,10 @@ import {
   verifyBadgeCrl,
 } from "../src/index.ts";
 import type {
+  BadgeCrlEntry,
   DeputyErrorCode,
   VerifiedBadgeCrl,
+  VerifyBadgeCrlParams,
   VerifyBadgeParams,
 } from "../src/index.ts";
 
@@ -319,6 +321,7 @@ describe("badges & badge revocation list (BCRL)", () => {
     const verifiedWrongCrl = await verifyBadgeCrl({
       bcrlJws: wrongCrl.jws,
       sheriffPublicKey: otherSheriff.publicKey,
+      minVersion: 1,
       now: NOW,
     });
     await assert.rejects(
@@ -449,6 +452,7 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadgeCrl({
         bcrlJws: crl2.jws,
         sheriffPublicKey: sheriff.publicKey,
+        minVersion: 2,
         now: new Date((NOW_SEC + 3600 + CLOCK_SKEW_SECONDS + 2) * 1000),
       }),
       (err) => {
@@ -460,6 +464,7 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadgeCrl({
         bcrlJws: crl2.jws,
         sheriffPublicKey: sheriff.publicKey,
+        minVersion: 2,
         now: new Date((NOW_SEC - CLOCK_SKEW_SECONDS - 2) * 1000),
       }),
       (err) => {
@@ -485,6 +490,7 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadgeCrl({
         bcrlJws: spoofedBcrl,
         sheriffPublicKey: sheriff.publicKey,
+        minVersion: 1,
         now: NOW,
       }),
       (err) => {
@@ -497,7 +503,7 @@ describe("badges & badge revocation list (BCRL)", () => {
       issueBadgeCrl({
         sheriffPrivateKey: sheriff.privateKey,
         sheriffKid,
-        version: 3,
+        version: 1,
         entries: [
           { jti: "dup-jti", revoked_at: NOW_SEC },
           { jti: "dup-jti", revoked_at: NOW_SEC + 1 },
@@ -509,6 +515,301 @@ describe("badges & badge revocation list (BCRL)", () => {
         return true;
       },
     );
+  });
+
+  it("hardens issueBadgeCrl previousBcrl chaining and verifyBadgeCrl minVersion/immutability (N4-N5)", async () => {
+    const sheriff = await generateSigningKeyPair();
+    const otherSheriff = await generateSigningKeyPair();
+    const sheriffKid = await computeJwkThumbprint(sheriff.publicKey);
+    const otherKid = await computeJwkThumbprint(otherSheriff.publicKey);
+
+    const crl1 = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 1,
+      entries: [{ jti: "jti-1", revoked_at: NOW_SEC, reason: "compromised" }],
+      validSeconds: 60,
+      now: NOW,
+    });
+    const vCrl1 = await verifyBadgeCrl({
+      bcrlJws: crl1.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 1,
+      now: NOW,
+    });
+
+    // N4: version > 1 without previousBcrl -> INVALID_BCRL
+    await assert.rejects(
+      issueBadgeCrl({
+        sheriffPrivateKey: sheriff.privateKey,
+        sheriffKid,
+        version: 2,
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+        return true;
+      },
+    );
+
+    // N4: version <= previousBcrl.version -> BCRL_ROLLBACK
+    await assert.rejects(
+      issueBadgeCrl({
+        sheriffPrivateKey: sheriff.privateKey,
+        sheriffKid,
+        version: 1,
+        previousBcrl: vCrl1,
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BCRL_ROLLBACK);
+        return true;
+      },
+    );
+
+    // N4: non-string sheriffKid -> INVALID_ARGUMENT (never raw TypeError)
+    for (const badKid of [undefined, null, 123, ""]) {
+      await assert.rejects(
+        issueBadgeCrl({
+          sheriffPrivateKey: sheriff.privateKey,
+          sheriffKid: badKid as unknown as string,
+          version: 2,
+          previousBcrl: vCrl1,
+          now: NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+
+    // N4: expired previousBcrl still rotates forward cleanly, preserving original metadata
+    const laterNow = new Date((NOW_SEC + 7200) * 1000);
+    const crl2 = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 2,
+      previousBcrl: vCrl1,
+      entries: [
+        { jti: "jti-1", revoked_at: NOW_SEC + 999, reason: "overwritten" },
+        { jti: "jti-2", revoked_at: NOW_SEC + 7200 },
+      ],
+      validSeconds: 3600,
+      now: laterNow,
+    });
+    assert.deepEqual(crl2.claims.revoked[0], {
+      jti: "jti-1",
+      revoked_at: NOW_SEC,
+      reason: "compromised",
+    });
+    assert.deepEqual(crl2.claims.revoked[1], {
+      jti: "jti-2",
+      revoked_at: NOW_SEC + 7200,
+    });
+
+    // N4: non-object entries in params.entries -> INVALID_BCRL (not raw TypeError)
+    await assert.rejects(
+      issueBadgeCrl({
+        sheriffPrivateKey: sheriff.privateKey,
+        sheriffKid,
+        version: 1,
+        entries: [null as unknown as BadgeCrlEntry],
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+        return true;
+      },
+    );
+
+    // N4: malformed previousBcrl cases -> INVALID_BCRL
+    const deletedInternal = new Set(vCrl1.revokedJtis);
+    Set.prototype.delete.call(deletedInternal, "jti-1");
+    const extraSet = new Set([...vCrl1.revokedJtis, "extra"]);
+    const spoofedSizeSet = new Set(vCrl1.revokedJtis);
+    spoofedSizeSet.add("extra-hidden");
+    Object.defineProperty(spoofedSizeSet, "size", { get: () => 1 });
+    const fakeSet = Object.create(Set.prototype, {
+      size: { get: () => 1 },
+      has: { value: () => true },
+    });
+    const sparseRevoked: BadgeCrlEntry[] = [];
+    sparseRevoked.length = 1;
+    const badPrevList: readonly unknown[] = [
+      null,
+      { ...vCrl1, claims: { ...vCrl1.claims, iss: otherKid } },
+      { ...vCrl1, claims: { ...vCrl1.claims, version: 99 } },
+      { ...vCrl1, revokedJtis: deletedInternal },
+      { ...vCrl1, revokedJtis: extraSet },
+      { ...vCrl1, revokedJtis: spoofedSizeSet },
+      { ...vCrl1, revokedJtis: fakeSet },
+      { ...vCrl1, claims: { ...vCrl1.claims, revoked: sparseRevoked } },
+    ];
+    for (const badPrev of badPrevList) {
+      await assert.rejects(
+        issueBadgeCrl({
+          sheriffPrivateKey: sheriff.privateKey,
+          sheriffKid,
+          version: 2,
+          previousBcrl: badPrev as VerifiedBadgeCrl,
+          now: NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+          return true;
+        },
+      );
+    }
+
+    // N4: single-read snapshot proof across previousBcrl getters
+    const counts = {
+      issuerKid: 0,
+      version: 0,
+      claims: 0,
+      revokedJtis: 0,
+      claimsV: 0,
+      claimsIss: 0,
+      claimsVersion: 0,
+      claimsIssuedAt: 0,
+      claimsExpiresAt: 0,
+      claimsRevoked: 0,
+    };
+    const spyingPrev: VerifiedBadgeCrl = {
+      header: vCrl1.header,
+      get issuerKid() {
+        counts.issuerKid++;
+        return counts.issuerKid === 1 ? vCrl1.issuerKid : otherKid;
+      },
+      get version() {
+        counts.version++;
+        return counts.version === 1 ? vCrl1.version : 99;
+      },
+      get claims() {
+        counts.claims++;
+        return {
+          get v() {
+            counts.claimsV++;
+            return vCrl1.claims.v;
+          },
+          get iss() {
+            counts.claimsIss++;
+            return counts.claimsIss === 1 ? vCrl1.claims.iss : otherKid;
+          },
+          get version() {
+            counts.claimsVersion++;
+            return vCrl1.claims.version;
+          },
+          get issued_at() {
+            counts.claimsIssuedAt++;
+            return vCrl1.claims.issued_at;
+          },
+          get expires_at() {
+            counts.claimsExpiresAt++;
+            return vCrl1.claims.expires_at;
+          },
+          get revoked() {
+            counts.claimsRevoked++;
+            return vCrl1.claims.revoked;
+          },
+        };
+      },
+      get revokedJtis() {
+        counts.revokedJtis++;
+        return counts.revokedJtis === 1 ? vCrl1.revokedJtis : new Set<string>();
+      },
+    };
+    const fromSpy = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 2,
+      previousBcrl: spyingPrev,
+      now: NOW,
+    });
+    assert.equal(fromSpy.claims.revoked[0]?.jti, "jti-1");
+    assert.deepEqual(counts, {
+      issuerKid: 1,
+      version: 1,
+      claims: 1,
+      revokedJtis: 1,
+      claimsV: 1,
+      claimsIss: 1,
+      claimsVersion: 1,
+      claimsIssuedAt: 1,
+      claimsExpiresAt: 1,
+      claimsRevoked: 1,
+    });
+
+    // N5: minVersion 0/-0 pass, === pass vs -1 BCRL_ROLLBACK, invalid values -> INVALID_ARGUMENT
+    for (const floor of [0, -0]) {
+      const ok = await verifyBadgeCrl({
+        bcrlJws: crl1.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        minVersion: floor,
+        now: NOW,
+      });
+      assert.equal(ok.version, 1);
+    }
+    const vCrl2 = await verifyBadgeCrl({
+      bcrlJws: crl2.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 2,
+      now: laterNow,
+    });
+    assert.equal(vCrl2.version, 2);
+    await assert.rejects(
+      verifyBadgeCrl({
+        bcrlJws: crl1.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        minVersion: 2,
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BCRL_ROLLBACK);
+        return true;
+      },
+    );
+    const badMinValues: readonly unknown[] = [
+      undefined,
+      null,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      "1",
+    ];
+    for (const badMin of badMinValues) {
+      await assert.rejects(
+        verifyBadgeCrl({
+          bcrlJws: crl1.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          minVersion: badMin,
+          now: NOW,
+        } as unknown as VerifyBadgeCrlParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+
+    // N5: returned VerifiedBadgeCrl is deeply frozen and revokedJtis blocks mutations
+    assert.equal(Object.isFrozen(vCrl2), true);
+    assert.equal(Object.isFrozen(vCrl2.header), true);
+    assert.equal(Object.isFrozen(vCrl2.claims), true);
+    assert.equal(Object.isFrozen(vCrl2.claims.revoked), true);
+    assert.equal(Object.isFrozen(vCrl2.claims.revoked[0]), true);
+    assert.equal(Object.isFrozen(vCrl2.revokedJtis), true);
+    assert.equal(vCrl2.revokedJtis instanceof Set, true);
+    assert.equal(vCrl2.revokedJtis.has("jti-1"), true);
+    assert.equal(vCrl2.revokedJtis.has("jti-2"), true);
+    const mutable = vCrl2.revokedJtis as Set<string>;
+    assert.throws(() => mutable.add("dead"), TypeError);
+    assert.throws(() => mutable.delete("jti-1"), TypeError);
+    assert.throws(() => mutable.clear(), TypeError);
+    assert.equal(vCrl2.revokedJtis.size, 2);
   });
 
   it("enforces required expectedDeputyKid, required verifiedBcrl, freshness, consistency, and single-read snapshotting (N1-N3)", async () => {

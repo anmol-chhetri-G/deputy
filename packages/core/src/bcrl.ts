@@ -36,6 +36,10 @@ const BCRL_ENTRY_ALLOWED_KEYS = new Set(["jti", "revoked_at", "reason"]);
 const ID_RE = /^[\x21-\x7e]{1,128}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_REASON_LENGTH = 256;
+const SET_SIZE_GETTER = Object.getOwnPropertyDescriptor(
+  Set.prototype,
+  "size",
+)!.get!;
 
 export interface IssueBadgeCrlParams {
   readonly sheriffPrivateKey: CryptoKey;
@@ -58,7 +62,7 @@ export interface VerifyBadgeCrlParams {
   readonly bcrlJws: string;
   readonly sheriffPublicKey: CryptoKey;
   readonly expectedSheriffKid?: string;
-  readonly minVersion?: number;
+  readonly minVersion: number;
   readonly now?: Date;
   readonly clockSkewSeconds?: number;
   readonly maxLength?: number;
@@ -100,6 +104,135 @@ function resolveSkew(skew?: number): number {
     );
   }
   return val;
+}
+
+function assertMinVersion(minVersion: number): number {
+  if (
+    typeof minVersion !== "number" ||
+    !Number.isSafeInteger(minVersion) ||
+    minVersion < 0
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "minVersion must be a non-negative safe integer",
+    );
+  }
+  return minVersion === 0 ? 0 : minVersion;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function freezeReadonlySet<T>(items: Iterable<T>): ReadonlySet<T> {
+  const set = new Set<T>(items);
+  const blockMutation = (): never => {
+    throw new TypeError("VerifiedBadgeCrl.revokedJtis is read-only");
+  };
+  Object.defineProperties(set, {
+    add: { value: blockMutation, writable: false, configurable: false },
+    delete: { value: blockMutation, writable: false, configurable: false },
+    clear: { value: blockMutation, writable: false, configurable: false },
+  });
+  return Object.freeze(set);
+}
+
+interface PreviousBcrlSnapshot {
+  readonly issuerKid: string;
+  readonly version: number;
+  readonly entries: Map<string, BadgeCrlEntry>;
+}
+
+function snapshotPreviousBcrl(input: VerifiedBadgeCrl): PreviousBcrlSnapshot {
+  if (input === null || typeof input !== "object") {
+    failBcrl("previousBcrl must be an object");
+  }
+  const issuerKid = input.issuerKid;
+  const version = input.version;
+  const claims = input.claims;
+  const revokedJtis = input.revokedJtis;
+
+  if (typeof issuerKid !== "string" || !ID_RE.test(issuerKid)) {
+    failBcrl("previousBcrl issuerKid is invalid");
+  }
+  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+    failBcrl("previousBcrl version must be a positive safe integer");
+  }
+  if (!isPlainObject(claims)) {
+    failBcrl("previousBcrl claims must be a plain object");
+  }
+  const claimsV = claims.v;
+  const claimsIss = claims.iss;
+  const claimsVersion = claims.version;
+  const issuedAt = claims.issued_at;
+  const expiresAt = claims.expires_at;
+  const claimsRevoked = claims.revoked;
+
+  if (claimsV !== DEPUTY_PROTOCOL_VERSION) {
+    failBcrl(`Unsupported previousBcrl version: ${String(claimsV)}`);
+  }
+  if (
+    typeof claimsIss !== "string" ||
+    !ID_RE.test(claimsIss) ||
+    !constantTimeEqualString(claimsIss, issuerKid)
+  ) {
+    failBcrl("previousBcrl claims.iss does not match issuerKid");
+  }
+  if (
+    typeof claimsVersion !== "number" ||
+    !Number.isSafeInteger(claimsVersion) ||
+    claimsVersion !== version
+  ) {
+    failBcrl("previousBcrl claims.version does not match version");
+  }
+  if (
+    typeof issuedAt !== "number" ||
+    !Number.isSafeInteger(issuedAt) ||
+    issuedAt < 0 ||
+    typeof expiresAt !== "number" ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= issuedAt
+  ) {
+    failBcrl("previousBcrl has an invalid issued_at/expires_at window");
+  }
+  if (!Array.isArray(claimsRevoked)) {
+    failBcrl("previousBcrl claims.revoked must be an array");
+  }
+
+  const entries = new Map<string, BadgeCrlEntry>();
+  const len = claimsRevoked.length;
+  for (let i = 0; i < len; i++) {
+    const entry = validateEntry(claimsRevoked[i], i);
+    if (entries.has(entry.jti)) {
+      failBcrl(`previousBcrl contains duplicate revoked jti: ${entry.jti}`);
+    }
+    entries.set(entry.jti, entry);
+  }
+
+  try {
+    if (!(revokedJtis instanceof Set)) {
+      failBcrl("previousBcrl revokedJtis must be a Set");
+    }
+    if (SET_SIZE_GETTER.call(revokedJtis) !== entries.size) {
+      failBcrl("previousBcrl revokedJtis does not match claims.revoked");
+    }
+    for (const jti of entries.keys()) {
+      if (!Set.prototype.has.call(revokedJtis, jti)) {
+        failBcrl("previousBcrl revokedJtis does not match claims.revoked");
+      }
+    }
+  } catch (err) {
+    if (err instanceof DeputyError) {
+      throw err;
+    }
+    failBcrl("previousBcrl revokedJtis must be a valid Set");
+  }
+
+  return { issuerKid, version, entries };
 }
 
 function validateEntry(entry: unknown, index: number): BadgeCrlEntry {
@@ -217,6 +350,13 @@ export async function issueBadgeCrl(
       "Badge CRL version must be a positive safe integer",
     );
   }
+  const sheriffKid = params.sheriffKid;
+  if (typeof sheriffKid !== "string" || !ID_RE.test(sheriffKid)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "sheriffKid must be 1-128 printable ASCII characters",
+    );
+  }
   const validSeconds = params.validSeconds ?? DEFAULT_BADGE_CRL_VALID_SECONDS;
   if (!Number.isSafeInteger(validSeconds) || validSeconds <= 0) {
     throw new DeputyError(
@@ -226,36 +366,55 @@ export async function issueBadgeCrl(
   }
   const issuedAt = nowEpochSeconds(params.now);
 
+  const previousBcrlInput = params.previousBcrl;
+  if (params.version > 1 && previousBcrlInput === undefined) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_BCRL,
+      "previousBcrl is required when issuing Badge CRL version > 1",
+    );
+  }
+
   const entryMap = new Map<string, BadgeCrlEntry>();
-  if (params.previousBcrl !== undefined) {
-    if (!constantTimeEqualString(params.previousBcrl.issuerKid, params.sheriffKid)) {
+  if (previousBcrlInput !== undefined) {
+    const prev = snapshotPreviousBcrl(previousBcrlInput);
+    if (!constantTimeEqualString(prev.issuerKid, sheriffKid)) {
       throw new DeputyError(
         DEPUTY_ERROR_CODES.KID_MISMATCH,
         "previousBcrl issuer does not match sheriffKid",
       );
     }
-    if (params.version <= params.previousBcrl.version) {
+    if (params.version <= prev.version) {
       throw new DeputyError(
         DEPUTY_ERROR_CODES.BCRL_ROLLBACK,
-        `New Badge CRL version (${params.version}) must exceed previous (${params.previousBcrl.version})`,
+        `New Badge CRL version (${params.version}) must exceed previous (${prev.version})`,
       );
     }
-    for (const entry of params.previousBcrl.claims.revoked) {
-      entryMap.set(entry.jti, entry);
+    for (const [jti, entry] of prev.entries) {
+      entryMap.set(jti, entry);
     }
   }
-  const incoming = new Set<string>();
-  for (const entry of params.entries ?? []) {
-    if (incoming.has(entry.jti)) {
-      failBcrl(`Badge CRL contains duplicate revoked jti: ${entry.jti}`);
+  const rawEntries = params.entries;
+  if (rawEntries !== undefined) {
+    if (!Array.isArray(rawEntries)) {
+      failBcrl("Badge CRL 'entries' must be an array");
     }
-    incoming.add(entry.jti);
-    entryMap.set(entry.jti, entry);
+    const incoming = new Set<string>();
+    const len = rawEntries.length;
+    for (let i = 0; i < len; i++) {
+      const entry = validateEntry(rawEntries[i], i);
+      if (incoming.has(entry.jti)) {
+        failBcrl(`Badge CRL contains duplicate revoked jti: ${entry.jti}`);
+      }
+      incoming.add(entry.jti);
+      if (!entryMap.has(entry.jti)) {
+        entryMap.set(entry.jti, entry);
+      }
+    }
   }
 
   const claims = validateBadgeCrlClaims({
     v: DEPUTY_PROTOCOL_VERSION,
-    iss: params.sheriffKid,
+    iss: sheriffKid,
     version: params.version,
     issued_at: issuedAt,
     expires_at: issuedAt + validSeconds,
@@ -263,7 +422,7 @@ export async function issueBadgeCrl(
   });
   const jws = await signJws(claims, params.sheriffPrivateKey, {
     typ: JWS_TYPES.BADGE_CRL,
-    kid: params.sheriffKid,
+    kid: sheriffKid,
     x5c: params.x5c,
     maxLength: params.maxLength ?? DEFAULT_BADGE_CRL_MAX_JWS_LENGTH,
   });
@@ -273,21 +432,14 @@ export async function issueBadgeCrl(
 /**
  * Verifies a `sheriff-badges.crl.jws` fail-closed: ES256 signature, `typ`,
  * `iss === header.kid === thumbprint(sheriffPublicKey)`, `±30s` window, and
- * `version >= minVersion` rollback protection.
+ * required `version >= minVersion` rollback protection.
  */
 export async function verifyBadgeCrl(
   params: VerifyBadgeCrlParams,
 ): Promise<VerifiedBadgeCrl> {
   const nowSec = nowEpochSeconds(params.now);
   const skew = resolveSkew(params.clockSkewSeconds);
-  if (params.minVersion !== undefined) {
-    if (!Number.isSafeInteger(params.minVersion) || params.minVersion < 0) {
-      throw new DeputyError(
-        DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-        "minVersion must be a non-negative safe integer",
-      );
-    }
-  }
+  const minVersion = assertMinVersion(params.minVersion);
 
   const { header, payload } = await verifyJws(
     params.bcrlJws,
@@ -311,18 +463,31 @@ export async function verifyBadgeCrl(
       "Badge CRL has expired",
     );
   }
-  if (params.minVersion !== undefined && payload.version < params.minVersion) {
+  if (payload.version < minVersion) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.BCRL_ROLLBACK,
-      `Badge CRL version ${payload.version} is older than required watermark ${params.minVersion}`,
+      `Badge CRL version ${payload.version} is older than required watermark ${minVersion}`,
     );
   }
 
-  return {
-    header,
-    claims: payload,
-    issuerKid: header.kid,
-    version: payload.version,
-    revokedJtis: new Set(payload.revoked.map((e) => e.jti)),
-  };
+  const frozenRevoked = Object.freeze(
+    payload.revoked.map((entry) => Object.freeze({ ...entry })),
+  );
+  const frozenClaims: BadgeCrlClaims = Object.freeze({
+    ...payload,
+    revoked: frozenRevoked,
+  });
+  const frozenHeader: JwsProtectedHeader = Object.freeze({
+    ...header,
+    ...(header.x5c !== undefined
+      ? { x5c: Object.freeze([...header.x5c]) }
+      : {}),
+  });
+  return Object.freeze({
+    header: frozenHeader,
+    claims: frozenClaims,
+    issuerKid: frozenHeader.kid,
+    version: frozenClaims.version,
+    revokedJtis: freezeReadonlySet(frozenRevoked.map((entry) => entry.jti)),
+  });
 }

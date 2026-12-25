@@ -464,9 +464,11 @@ export function buildCli(): Command {
     .requiredOption("--crl-version <n>", "Monotonic Badge CRL version")
     .option("--revoke <jtis...>", "Badge JTIs to revoke", [])
     .option("--prev-bcrl <file>", "Previous sheriff-badges.crl.jws to carry forward")
+    .option("--min-version <n>", "Minimum accepted version for --prev-bcrl", "0")
     .option("--valid-seconds <n>", "CRL lifetime in seconds", "3600")
     .requiredOption("--out <file>")
     .action(async (opts) => {
+      const minVersion = parseStrictNonNegInt(opts.minVersion, "min-version");
       const password = readPassword(opts);
       const sheriffKey = await decryptKeystore(readFileSync(opts.key, "utf8"), password);
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
@@ -479,6 +481,7 @@ export function buildCli(): Command {
           bcrlJws: prevText.trim(),
           sheriffPublicKey: pub,
           expectedSheriffKid: sheriffKey.kid,
+          minVersion,
         });
       }
       const nowSec = Math.floor(Date.now() / 1000);

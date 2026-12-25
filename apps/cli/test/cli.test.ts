@@ -662,6 +662,85 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
       );
       assert.equal(bcrlV2.version, 2);
       assert.equal(bcrlV2.revokedCount, 2);
+
+      // N4: --crl-version 2 without --prev-bcrl fails closed without writing output
+      const bcrlV2NoPrevOut = join(dir, "bcrl-v2-noprev.jws");
+      await assert.rejects(
+        () =>
+          runCli(
+            [
+              "bcrl", "issue",
+              "--key", join(pkiDir, "sheriff-sign.key.json"),
+              "--cert", join(pkiDir, "sheriff-sign.pem"),
+              "--password-env", "DEPUTY_ACTOR_PW",
+              "--crl-version", "2",
+              "--out", bcrlV2NoPrevOut,
+            ],
+            env,
+          ),
+        /previousBcrl is required/,
+      );
+      assert.equal(existsSync(bcrlV2NoPrevOut), false);
+
+      // N5: --min-version pass (1), rollback fail (2), and strict invalid value rejection
+      const bcrlV2MinOkOut = join(dir, "bcrl-v2-min1.jws");
+      const bcrlV2MinOk = await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "2",
+          "--prev-bcrl", bcrlV1Out,
+          "--min-version", "1",
+          "--revoke", "badge-2",
+          "--out", bcrlV2MinOkOut,
+        ],
+        env,
+      );
+      assert.equal(bcrlV2MinOk.version, 2);
+      assert.equal(bcrlV2MinOk.revokedCount, 2);
+
+      const bcrlV2RollbackOut = join(dir, "bcrl-v2-rollback.jws");
+      await assert.rejects(
+        () =>
+          runCli(
+            [
+              "bcrl", "issue",
+              "--key", join(pkiDir, "sheriff-sign.key.json"),
+              "--cert", join(pkiDir, "sheriff-sign.pem"),
+              "--password-env", "DEPUTY_ACTOR_PW",
+              "--crl-version", "2",
+              "--prev-bcrl", bcrlV1Out,
+              "--min-version", "2",
+              "--out", bcrlV2RollbackOut,
+            ],
+            env,
+          ),
+        /older than required watermark 2/,
+      );
+      assert.equal(existsSync(bcrlV2RollbackOut), false);
+
+      for (const badMin of ["-1", "1.5", "2abc", "NaN", "9007199254740992"]) {
+        const badOut = join(dir, `bcrl-badmin-${badMin}.jws`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "bcrl", "issue",
+                "--key", join(pkiDir, "sheriff-sign.key.json"),
+                "--cert", join(pkiDir, "sheriff-sign.pem"),
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--crl-version", "1",
+                "--min-version", badMin,
+                "--out", badOut,
+              ],
+              env,
+            ),
+          /min-version must be a non-negative safe integer/,
+        );
+        assert.equal(existsSync(badOut), false);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

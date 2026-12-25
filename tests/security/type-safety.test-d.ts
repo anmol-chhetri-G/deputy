@@ -26,6 +26,7 @@ import {
   signJws,
   verifyAndDecryptPopRequest,
   verifyBadge,
+  verifyBadgeCrl,
   verifyCaCrl,
   verifyCertificate,
   verifyDocument,
@@ -331,6 +332,17 @@ export function _verifyNegativeTypeContracts(
     expectedAud: "st",
     requiredAction: "pay",
     verifiedBcrl: {} as VerifiedBadgeCrl,
+  });
+  // @ts-expect-error verifyBadgeCrl requires minVersion (N5)
+  void verifyBadgeCrl({
+    bcrlJws: jws,
+    sheriffPublicKey: key,
+  });
+  void verifyBadgeCrl({
+    bcrlJws: jws,
+    sheriffPublicKey: key,
+    // @ts-expect-error verifyBadgeCrl minVersion must be a number (N5)
+    minVersion: "1",
   });
 
   // PoP transcript verification requires explicit request & badge bindings
