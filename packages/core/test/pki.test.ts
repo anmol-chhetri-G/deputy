@@ -1689,6 +1689,176 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     );
   });
 
+  it("snapshots VerifiedCrl properties once and resists Date subclass getTime TOCTOU (P3-3)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const goodKeys = await generateSigningKeyPair();
+    const revokedKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const goodLeaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: goodKeys.publicKey,
+      commonName: "good-alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const revokedLeaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: revokedKeys.publicKey,
+      commonName: "revoked-bob",
+      role: "deputy",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const crl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      entries: [{ serialNumber: revokedLeaf.serialNumber, reason: X509CrlReason.keyCompromise }],
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const baseVcrl = await verifyCaCrl({
+      crl: crl.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+
+    // Every VerifiedCrl property and crl.{thisUpdate,nextUpdate,entries} is read strictly once;
+    // a getter swapping revokedSerials to an empty Set on read 2 cannot bypass CERT_REVOKED.
+    const counts = {
+      crl: 0,
+      rootFingerprint: 0,
+      thisUpdate: 0,
+      nextUpdate: 0,
+      revokedSerials: 0,
+      crlNumber: 0,
+      crlThisUpdate: 0,
+      crlNextUpdate: 0,
+      crlEntries: 0,
+    };
+    const proxiedCrl = new Proxy(baseVcrl.crl, {
+      get(target, prop) {
+        if (prop === "thisUpdate") counts.crlThisUpdate++;
+        if (prop === "nextUpdate") counts.crlNextUpdate++;
+        if (prop === "entries") counts.crlEntries++;
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const spyingVcrl: VerifiedCrl = {
+      get crl() {
+        counts.crl++;
+        return proxiedCrl;
+      },
+      get rootFingerprint() {
+        counts.rootFingerprint++;
+        return baseVcrl.rootFingerprint;
+      },
+      get thisUpdate() {
+        counts.thisUpdate++;
+        return baseVcrl.thisUpdate;
+      },
+      get nextUpdate() {
+        counts.nextUpdate++;
+        return baseVcrl.nextUpdate;
+      },
+      get revokedSerials() {
+        counts.revokedSerials++;
+        return counts.revokedSerials === 1 ? baseVcrl.revokedSerials : new Set<string>();
+      },
+      get crlNumber() {
+        counts.crlNumber++;
+        return baseVcrl.crlNumber;
+      },
+    };
+    await assert.rejects(
+      verifyCertificate({
+        cert: revokedLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: spyingVcrl,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+    assert.deepEqual(counts, {
+      crl: 1,
+      rootFingerprint: 1,
+      thisUpdate: 1,
+      nextUpdate: 1,
+      revokedSerials: 1,
+      crlNumber: 1,
+      crlThisUpdate: 1,
+      crlNextUpdate: 1,
+      crlEntries: 1,
+    });
+
+    // Date subclass overriding getTime() cannot lie about an expired CRL or trigger TOCTOU
+    let getTimeCalls = 0;
+    const validMs = baseVcrl.nextUpdate.getTime();
+    const farFutureMs = validMs + 365 * 86_400_000;
+    class LyingDate extends Date {
+      override getTime(): number {
+        getTimeCalls++;
+        return getTimeCalls === 1 ? validMs : farFutureMs;
+      }
+    }
+    const lyingNextUpdate = new LyingDate(validMs);
+    const expiredNow = new Date(validMs + (CLOCK_SKEW_SECONDS + 2) * 1000);
+    const lyingCrl = new Proxy(baseVcrl.crl, {
+      get(target, prop) {
+        if (prop === "nextUpdate") return lyingNextUpdate;
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: goodLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: {
+          ...baseVcrl,
+          crl: lyingCrl,
+          nextUpdate: lyingNextUpdate,
+        },
+        minCrlNumber: 1,
+        now: expiredNow,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_EXPIRED);
+        return true;
+      },
+    );
+    assert.equal(getTimeCalls, 0);
+
+    // Fake object inheriting Date.prototype (no internal [[DateValue]] slot) fails closed with INVALID_CRL
+    const fakeDate = Object.setPrototypeOf({}, Date.prototype) as Date;
+    await assert.rejects(
+      verifyCertificate({
+        cert: goodLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: { ...baseVcrl, nextUpdate: fakeDate },
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+  });
+
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
     const caKeys = await generateSigningKeyPair();
     const oldKeys = await generateSigningKeyPair();
