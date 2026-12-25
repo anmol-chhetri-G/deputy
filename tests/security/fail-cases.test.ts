@@ -76,6 +76,7 @@ import type {
   EcPublicJwk,
   JwsType,
   KeystoreFile,
+  VerifiedBadgeCrl,
   VerifiedCrl,
 } from "../../packages/core/src/index.ts";
 
@@ -1313,6 +1314,23 @@ describe("security fail-cases: badges & BCRL", () => {
     });
     assert.equal(ok.claims.jti, badge.claims.jti);
 
+    const spoofedSizeBcrlSet = new Set(verifiedBcrl2.revokedJtis);
+    spoofedSizeBcrlSet.add("extra-hidden");
+    Object.defineProperty(spoofedSizeBcrlSet, "size", { get: () => 1 });
+    const shrunkBcrlSet = new Set(verifiedBcrl2.revokedJtis);
+    Set.prototype.delete.call(shrunkBcrlSet, badge.claims.jti);
+    let getterReads = 0;
+    const toctouBcrl: VerifiedBadgeCrl = {
+      header: verifiedBcrl2.header,
+      issuerKid: verifiedBcrl2.issuerKid,
+      version: verifiedBcrl2.version,
+      claims: verifiedBcrl2.claims,
+      get revokedJtis() {
+        getterReads++;
+        return getterReads === 1 ? verifiedBcrl2.revokedJtis : new Set<string>();
+      },
+    };
+
     const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
       {
         name: "attacker presenting Deputy's badge (sub mismatch) rejected",
@@ -1323,6 +1341,7 @@ describe("security fail-cases: badges & BCRL", () => {
             expectedDeputyKid: f.attacker.kid,
             expectedAud: "station-1",
             requiredAction: "payroll:submit",
+            verifiedBcrl: verifiedBcrl1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.KID_MISMATCH },
@@ -1333,8 +1352,10 @@ describe("security fail-cases: badges & BCRL", () => {
           verifyBadge({
             badgeJws: badge.jws,
             sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
             expectedAud: "station-2",
             requiredAction: "payroll:submit",
+            verifiedBcrl: verifiedBcrl1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.BADGE_AUD_MISMATCH },
@@ -1345,8 +1366,10 @@ describe("security fail-cases: badges & BCRL", () => {
           verifyBadge({
             badgeJws: badge.jws,
             sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
             expectedAud: "station-1",
             requiredAction: "payroll:delete",
+            verifiedBcrl: verifiedBcrl1,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.BADGE_ACTION_DENIED },
@@ -1372,6 +1395,7 @@ describe("security fail-cases: badges & BCRL", () => {
           verifyBadge({
             badgeJws: badge.jws,
             sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
             expectedAud: "station-1",
             requiredAction: "payroll:submit",
             verifiedBcrl: verifiedBcrl2,
@@ -1385,12 +1409,129 @@ describe("security fail-cases: badges & BCRL", () => {
           verifyBadge({
             badgeJws: badge.jws,
             sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
             expectedAud: "station-1",
             requiredAction: "payroll:submit",
             verifiedBcrl: attackerBcrl,
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadge missing expectedDeputyKid rejected (N1)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: verifiedBcrl1,
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof verifyBadge>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "verifyBadge missing verifiedBcrl rejected (N2)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof verifyBadge>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadge expired verifiedBcrl rejected (N3)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: verifiedBcrl1,
+            now: new Date((nowSec + 3600 + CLOCK_SKEW_SECONDS + 2) * 1000),
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BCRL_EXPIRED },
+      },
+      {
+        name: "verifyBadge mismatched verifiedBcrl claims.iss rejected (N3)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: {
+              ...verifiedBcrl1,
+              claims: { ...verifiedBcrl1.claims, iss: f.attacker.kid },
+            },
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadge mismatched verifiedBcrl claims.version rejected (N3)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: {
+              ...verifiedBcrl1,
+              claims: { ...verifiedBcrl1.claims, version: 99 },
+            },
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadge Set.prototype.delete.call on verifiedBcrl.revokedJtis rejected (N3)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: { ...verifiedBcrl2, revokedJtis: shrunkBcrlSet },
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadge spoofed size getter on verifiedBcrl.revokedJtis rejected (N3)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: { ...verifiedBcrl2, revokedJtis: spoofedSizeBcrlSet },
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_BCRL },
+      },
+      {
+        name: "verifyBadge getter TOCTOU on verifiedBcrl.revokedJtis still rejects revoked Badge (N3)",
+        run: () =>
+          verifyBadge({
+            badgeJws: badge.jws,
+            sheriffPublicKey: f.sheriffKeys.publicKey,
+            expectedDeputyKid: f.deputySign.kid,
+            expectedAud: "station-1",
+            requiredAction: "payroll:submit",
+            verifiedBcrl: toctouBcrl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.BADGE_REVOKED },
       },
       {
         name: "rolled-back BCRL version below watermark rejected",
@@ -1758,6 +1899,19 @@ describe("security fail-cases: detached document signing", () => {
     const f = await createPkiFixture();
     const nowSec = Math.floor(BASE_NOW.getTime() / 1000);
     const docBytes = utf8Encode("Legal agreement v1");
+    const docBcrl = await verifyBadgeCrl({
+      bcrlJws: (
+        await issueBadgeCrl({
+          sheriffPrivateKey: f.sheriffKeys.privateKey,
+          sheriffKid: f.sheriff.kid,
+          version: 1,
+          now: BASE_NOW,
+        })
+      ).jws,
+      sheriffPublicKey: f.sheriffKeys.publicKey,
+      minVersion: 1,
+      now: BASE_NOW,
+    });
     const badge = await verifyBadge({
       badgeJws: (
         await issueBadge({
@@ -1772,8 +1926,10 @@ describe("security fail-cases: detached document signing", () => {
         })
       ).jws,
       sheriffPublicKey: f.sheriffKeys.publicKey,
+      expectedDeputyKid: f.deputySign.kid,
       expectedAud: "legal.station.local",
       requiredAction: "doc:sign",
+      verifiedBcrl: docBcrl,
       now: BASE_NOW,
     });
     const signed = await signDocument({

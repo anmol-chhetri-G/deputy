@@ -39,6 +39,7 @@ import type {
   JwsProtectedHeader,
   KeystoreFile,
   PoPTranscriptClaims,
+  VerifiedBadgeCrl,
   VerifiedCrl,
   UseReceiptClaims,
 } from "../../packages/core/src/index.ts";
@@ -298,9 +299,39 @@ export function _verifyNegativeTypeContracts(
   // @ts-expect-error sealData kind must be badge | file only
   void sealData({ plaintext: bytes, kind: "receipt", recipientPublicKey: key });
 
-  // Badge verification requires explicit aud and action
+  // Badge verification requires explicit aud, action, deputy kid, and verifiedBcrl
   // @ts-expect-error verifyBadge requires expectedAud and requiredAction
-  void verifyBadge({ badgeJws: jws, sheriffPublicKey: key });
+  void verifyBadge({
+    badgeJws: jws,
+    sheriffPublicKey: key,
+    expectedDeputyKid: "d",
+    verifiedBcrl: {} as VerifiedBadgeCrl,
+  });
+  // @ts-expect-error verifyBadge requires expectedDeputyKid (N1)
+  void verifyBadge({
+    badgeJws: jws,
+    sheriffPublicKey: key,
+    expectedAud: "st",
+    requiredAction: "pay",
+    verifiedBcrl: {} as VerifiedBadgeCrl,
+  });
+  // @ts-expect-error verifyBadge requires verifiedBcrl (N2)
+  void verifyBadge({
+    badgeJws: jws,
+    sheriffPublicKey: key,
+    expectedDeputyKid: "d",
+    expectedAud: "st",
+    requiredAction: "pay",
+  });
+  void verifyBadge({
+    badgeJws: jws,
+    sheriffPublicKey: key,
+    // @ts-expect-error verifyBadge expectedDeputyKid must be a string (N1)
+    expectedDeputyKid: 123,
+    expectedAud: "st",
+    requiredAction: "pay",
+    verifiedBcrl: {} as VerifiedBadgeCrl,
+  });
 
   // PoP transcript verification requires explicit request & badge bindings
   // @ts-expect-error verifyAndDecryptPopRequest requires nonce, station, badge, method, path, and ephemeral keys

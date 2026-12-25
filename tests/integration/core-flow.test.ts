@@ -342,12 +342,38 @@ describe("Tier 1 end-to-end core protocol flow", () => {
       verifyBadge({
         badgeJws: unsealedBadgeJws,
         sheriffPublicKey: verifiedSheriffCert.publicKey,
+        expectedDeputyKid: deputySignCert.kid,
         expectedAud: "payroll.station.local",
         requiredAction: "payroll:submit",
         verifiedBcrl: verifiedBcrl2,
         now: NOW,
       }),
       (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.BADGE_REVOKED,
+    );
+    // N1/N3 negative checks: wrong Deputy kid and expired verifiedBcrl
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: unsealedBadgeJws,
+        sheriffPublicKey: verifiedSheriffCert.publicKey,
+        expectedDeputyKid: stationCert.kid,
+        expectedAud: "payroll.station.local",
+        requiredAction: "payroll:submit",
+        verifiedBcrl: verifiedBcrl1,
+        now: NOW,
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.KID_MISMATCH,
+    );
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: unsealedBadgeJws,
+        sheriffPublicKey: verifiedSheriffCert.publicKey,
+        expectedDeputyKid: deputySignCert.kid,
+        expectedAud: "payroll.station.local",
+        requiredAction: "payroll:submit",
+        verifiedBcrl: verifiedBcrl2,
+        now: new Date((verifiedBcrl2.claims.expires_at + 60) * 1000),
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.BCRL_EXPIRED,
     );
 
     // 8. Rotate Deputy signing key via CA -> old cert revoked, new cert valid
