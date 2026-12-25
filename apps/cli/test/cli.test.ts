@@ -5,8 +5,16 @@ import { promisify } from "node:util";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { decryptKeystore, parseCertificate } from "@deputy/core";
+import {
+  bytesToBase64,
+  computeReceiptHash,
+  decryptKeystore,
+  issueAuditChallenge,
+  issueUseReceipt,
+  parseCertificate,
+} from "@deputy/core";
 import { StationStore } from "../../../packages/station-sdk/src/index.ts";
 import { createDemoStationApp } from "../../demo-station/src/app.ts";
 
@@ -624,6 +632,378 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
       );
       assert.equal(bcrlV2.version, 2);
       assert.equal(bcrlV2.revokedCount, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates audit pull flags, incremental anchors, nonce binding, sheriff binding, and head consistency", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "deputy-cli-audit-"));
+    const pkiDir = join(dir, "pki");
+    const env = {
+      DEPUTY_CA_PW: "ca-pass-123",
+      DEPUTY_ACTOR_PW: "actor-pass-123",
+    };
+
+    try {
+      const caInit = await runCli(
+        ["ca", "init", "--cn", "Deputy Root", "--out", pkiDir, "--password-env", "DEPUTY_CA_PW"],
+        env,
+      );
+      const rootPin = caInit.fingerprint as string;
+      const alice = await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "alice",
+          "--role", "sheriff",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      const bobDir = join(dir, "bob");
+      const bob = await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "bob-sheriff",
+          "--role", "sheriff",
+          "--out", bobDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "charlie",
+          "--role", "deputy",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "demo.station.local",
+          "--role", "station",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      const badgeIssued = await runCli(
+        [
+          "badge", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--aud", "demo.station.local",
+          "--action", "payroll:submit",
+          "--max-uses", "2",
+          "--out", join(dir, "badge.jws"),
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "1",
+          "--out", join(dir, `${alice.signKid as string}.crl.jws`),
+        ],
+        env,
+      );
+
+      const baseAuditArgs = (url: string, extra: string[] = []) => [
+        "audit", "pull",
+        "--url", url,
+        "--key", join(pkiDir, "sheriff-sign.key.json"),
+        "--cert", join(pkiDir, "sheriff-sign.pem"),
+        "--password-env", "DEPUTY_ACTOR_PW",
+        "--root-cert", join(pkiDir, "ca.pem"),
+        "--root-pin", rootPin,
+        "--ca-crl", join(pkiDir, "ca.crl"),
+        ...extra,
+      ];
+
+      // Flag validation (fails before contacting station)
+      const dummyUrl = "http://127.0.0.1:1";
+      const fakeHash = "A".repeat(43);
+      await assert.rejects(
+        () => runCli(baseAuditArgs(dummyUrl, ["--pinned-seq", "1"]), env),
+        /--pinned-seq and --pinned-hash must be provided together/,
+      );
+      await assert.rejects(
+        () => runCli(baseAuditArgs(dummyUrl, ["--pinned-hash", fakeHash]), env),
+        /--pinned-seq and --pinned-hash must be provided together/,
+      );
+      await assert.rejects(
+        () => runCli(baseAuditArgs(dummyUrl, ["--pinned-seq", "1", "--pinned-hash", ""]), env),
+        /--pinned-hash must be non-empty/,
+      );
+      for (const badSeq of ["0", "1abc", "1.5"]) {
+        await assert.rejects(
+          () =>
+            runCli(
+              baseAuditArgs(dummyUrl, ["--pinned-seq", badSeq, "--pinned-hash", fakeHash]),
+              env,
+            ),
+          /pinned-seq must be a positive safe integer/,
+        );
+      }
+      for (const badAfter of ["-1", "1.5"]) {
+        await assert.rejects(
+          () => runCli(baseAuditArgs(dummyUrl, ["--after-seq", badAfter]), env),
+          /after-seq must be a non-negative safe integer/,
+        );
+      }
+      await assert.rejects(
+        () => runCli(baseAuditArgs(dummyUrl, ["--after-seq", "1"]), env),
+        /--after-hash is required when --after-seq > 0/,
+      );
+      await assert.rejects(
+        () => runCli(baseAuditArgs(dummyUrl, ["--after-seq", "0", "--after-hash", fakeHash]), env),
+        /--after-hash cannot be used when --after-seq is 0/,
+      );
+
+      // Real demo-station: empty pull + incremental pull (afterSeq 1, then caught-up afterSeq 2)
+      const stationKey = await decryptKeystore(
+        readFileSync(join(pkiDir, "station-sign.key.json"), "utf8"),
+        env.DEPUTY_ACTOR_PW,
+      );
+      const stationCert = parseCertificate(readFileSync(join(pkiDir, "station-sign.pem"), "utf8"));
+      const stationCertB64 = bytesToBase64(new Uint8Array(stationCert.rawData));
+      const store = new StationStore(":memory:");
+      store.enrollSheriff({
+        sheriffKid: alice.signKid as string,
+        ownerAccountId: "acct-alice",
+        certPem: readFileSync(join(pkiDir, "sheriff-sign.pem"), "utf8"),
+      });
+      const { app } = createDemoStationApp({
+        stationAud: "demo.station.local",
+        stationKid: stationKey.kid,
+        stationPrivateKey: stationKey.privateKey,
+        stationCertRawDer: new Uint8Array(stationCert.rawData),
+        rootCertPem: readFileSync(join(pkiDir, "ca.pem"), "utf8"),
+        pinnedRootFingerprint: rootPin,
+        store,
+        getCaCrlPem: () => readFileSync(join(pkiDir, "ca.crl"), "utf8"),
+        getBadgeCrlJws: (kid) => readFileSync(join(dir, `${kid}.crl.jws`), "utf8"),
+      });
+      const server = app.listen(0, "127.0.0.1");
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      let seq1ReceiptJws: string;
+      let seq1Hash: string;
+      let seq2Hash: string;
+      try {
+        const emptyPull = await runCli(baseAuditArgs(baseUrl), env);
+        assert.deepEqual(emptyPull, {
+          verified: true,
+          count: 0,
+          headSeq: 0,
+          headHash: null,
+        });
+
+        const req1 = await runCli(
+          [
+            "request", "send",
+            "--url", baseUrl,
+            "--path", "/payroll/submit",
+            "--badge", join(dir, "badge.jws"),
+            "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+            "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+            "--password-env", "DEPUTY_ACTOR_PW",
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--aud", "demo.station.local",
+            "--body", '{"employeeId":"emp-1","amount":100,"period":"2026-W52"}',
+          ],
+          env,
+        );
+        const req2 = await runCli(
+          [
+            "request", "send",
+            "--url", baseUrl,
+            "--path", "/payroll/submit",
+            "--badge", join(dir, "badge.jws"),
+            "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+            "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+            "--password-env", "DEPUTY_ACTOR_PW",
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--aud", "demo.station.local",
+            "--body", '{"employeeId":"emp-2","amount":200,"period":"2026-W52"}',
+          ],
+          env,
+        );
+        seq1ReceiptJws = req1.receiptJws as string;
+        seq1Hash = await computeReceiptHash(seq1ReceiptJws);
+        seq2Hash = await computeReceiptHash(req2.receiptJws as string);
+
+        const fullPull = await runCli(baseAuditArgs(baseUrl), env);
+        assert.deepEqual(fullPull, {
+          verified: true,
+          count: 2,
+          headSeq: 2,
+          headHash: seq2Hash,
+        });
+
+        const deltaPull = await runCli(
+          baseAuditArgs(baseUrl, ["--after-seq", "1", "--after-hash", seq1Hash]),
+          env,
+        );
+        assert.deepEqual(deltaPull, {
+          verified: true,
+          count: 1,
+          headSeq: 2,
+          headHash: seq2Hash,
+        });
+
+        const caughtUpPull = await runCli(
+          baseAuditArgs(baseUrl, [
+            "--after-seq", "2",
+            "--after-hash", seq2Hash,
+            "--pinned-seq", "2",
+            "--pinned-hash", seq2Hash,
+          ]),
+          env,
+        );
+        assert.deepEqual(caughtUpPull, {
+          verified: true,
+          count: 0,
+          headSeq: 2,
+          headHash: seq2Hash,
+        });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        store.close();
+      }
+
+      // Stub server tests: tampered outer nonce, cross-Sheriff chain, mismatched headSeq/headHash
+      const bobReceipt = await issueUseReceipt({
+        stationPrivateKey: stationKey.privateKey,
+        stationKid: stationKey.kid,
+        seq: 1,
+        prevHash: null,
+        badgeJti: badgeIssued.jti as string,
+        sheriffKid: bob.signKid as string,
+        deputyKid: "deputy-kid-placeholder",
+        ownerAccountId: "acct-bob",
+        action: "payroll:submit",
+        method: "POST",
+        path: "/payroll/submit",
+        bodySha256: fakeHash,
+        useCount: 1,
+        x5c: [stationCertB64],
+      });
+
+      type StubMode = "tampered-nonce" | "wrong-sheriff" | "bad-head-seq" | "bad-head-hash";
+      let mode: StubMode = "tampered-nonce";
+      let receiptsHit = false;
+      const stub = createServer(async (req, res) => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/deputy/audit/challenge") {
+          const ch = await issueAuditChallenge({
+            stationPrivateKey: stationKey.privateKey,
+            stationKid: stationKey.kid,
+            ttlSeconds: 60,
+            x5c: [stationCertB64],
+          });
+          res.end(
+            JSON.stringify({
+              challengeJws: ch.jws,
+              nonce: mode === "tampered-nonce" ? "tampered-nonce" : ch.nonce,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/deputy/audit/receipts") {
+          receiptsHit = true;
+          if (mode === "wrong-sheriff") {
+            res.end(
+              JSON.stringify({
+                receipts: [bobReceipt.jws],
+                headSeq: 1,
+                headHash: bobReceipt.hash,
+              }),
+            );
+            return;
+          }
+          if (mode === "bad-head-seq") {
+            res.end(
+              JSON.stringify({
+                receipts: [seq1ReceiptJws],
+                headSeq: 99,
+                headHash: seq1Hash,
+              }),
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              receipts: [seq1ReceiptJws],
+              headSeq: 1,
+              headHash: fakeHash,
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      });
+      stub.listen(0, "127.0.0.1");
+      await new Promise<void>((resolve) => stub.once("listening", resolve));
+      const stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+
+      try {
+        mode = "tampered-nonce";
+        receiptsHit = false;
+        await assert.rejects(
+          () => runCli(baseAuditArgs(stubUrl), env),
+          /nonce mismatch/,
+        );
+        assert.equal(receiptsHit, false);
+
+        mode = "wrong-sheriff";
+        await assert.rejects(
+          () => runCli(baseAuditArgs(stubUrl), env),
+          /sheriff_kid does not match expected Sheriff/,
+        );
+
+        mode = "bad-head-seq";
+        await assert.rejects(
+          () => runCli(baseAuditArgs(stubUrl), env),
+          /Audit response head mismatch/,
+        );
+
+        mode = "bad-head-hash";
+        await assert.rejects(
+          () => runCli(baseAuditArgs(stubUrl), env),
+          /Audit response head mismatch/,
+        );
+      } finally {
+        await new Promise<void>((resolve) => stub.close(() => resolve()));
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

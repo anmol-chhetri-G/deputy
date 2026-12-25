@@ -84,6 +84,28 @@ function parseMinCrlNumber(value: string): number {
   return n;
 }
 
+function parseStrictNonNegInt(value: string, label: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new Error(`${label} must be a non-negative safe integer`);
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`${label} must be a non-negative safe integer`);
+  }
+  return n;
+}
+
+function parseStrictPositiveInt(value: string, label: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new Error(`${label} must be a positive safe integer`);
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`${label} must be a positive safe integer`);
+  }
+  return n;
+}
+
 function parseCrlReason(reason?: string): X509CrlReason {
   switch ((reason ?? "keyCompromise").toLowerCase()) {
     case "unspecified":
@@ -726,15 +748,40 @@ export function buildCli(): Command {
     .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
     .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .option("--after-seq <n>", "Pull receipts after sequence number", "0")
+    .option("--after-hash <hash>", "Receipt hash anchor matching --after-seq (required when --after-seq > 0)")
     .option("--pinned-seq <n>")
     .option("--pinned-hash <hash>")
     .action(async (opts) => {
       const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
+      const afterSeq = parseStrictNonNegInt(opts.afterSeq, "after-seq");
+      let startAfter: { seq: number; hash: string } | undefined;
+      if (afterSeq > 0) {
+        if (typeof opts.afterHash !== "string" || opts.afterHash.length === 0) {
+          throw new Error("--after-hash is required when --after-seq > 0");
+        }
+        startAfter = { seq: afterSeq, hash: opts.afterHash };
+      } else if (opts.afterHash !== undefined) {
+        throw new Error("--after-hash cannot be used when --after-seq is 0");
+      }
+
+      const hasPinnedSeq = opts.pinnedSeq !== undefined;
+      const hasPinnedHash = opts.pinnedHash !== undefined;
+      if (hasPinnedSeq !== hasPinnedHash) {
+        throw new Error("--pinned-seq and --pinned-hash must be provided together");
+      }
+      let pinnedHead: { seq: number; hash: string } | undefined;
+      if (hasPinnedSeq && hasPinnedHash) {
+        const pinnedSeq = parseStrictPositiveInt(opts.pinnedSeq, "pinned-seq");
+        if (typeof opts.pinnedHash !== "string" || opts.pinnedHash.length === 0) {
+          throw new Error("--pinned-hash must be non-empty");
+        }
+        pinnedHead = { seq: pinnedSeq, hash: opts.pinnedHash };
+      }
+
       const password = readPassword(opts);
       const sheriffKey = await decryptKeystore(readFileSync(opts.key, "utf8"), password);
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
-      const afterSeq = parseNonNegInt(opts.afterSeq, "after-seq");
       const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
         rootCertPem,
@@ -760,20 +807,25 @@ export function buildCli(): Command {
         expectedRole: "station",
         expectedPurpose: "sign",
       });
-      await verifyAuditChallenge({
+      const verifiedAuditChallenge = await verifyAuditChallenge({
         challengeJws: ch.challengeJws,
         stationPublicKey: stationCert.publicKey,
         expectedStationKid: stationCert.kid,
       });
+      if (typeof ch.nonce !== "string" || ch.nonce !== verifiedAuditChallenge.nonce) {
+        throw new Error(
+          "Audit challenge nonce mismatch between outer envelope and signed challenge",
+        );
+      }
 
       const bodyHash = await sha256Base64Url(
-        utf8Encode(JSON.stringify({ nonce: ch.nonce, afterSeq })),
+        utf8Encode(JSON.stringify({ nonce: verifiedAuditChallenge.nonce, afterSeq })),
       );
       const proofJws = await signJws(
         {
           v: DEPUTY_PROTOCOL_VERSION,
           action: "audit:pull",
-          nonce: ch.nonce,
+          nonce: verifiedAuditChallenge.nonce,
           station_kid: stationCert.kid,
           method: "POST",
           path: "/deputy/audit/receipts",
@@ -790,27 +842,37 @@ export function buildCli(): Command {
       const pullRes = await fetch(`${opts.url}/deputy/audit/receipts`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ nonce: ch.nonce, proofJws, afterSeq }),
+        body: JSON.stringify({
+          nonce: verifiedAuditChallenge.nonce,
+          proofJws,
+          afterSeq,
+        }),
       });
       if (!pullRes.ok) {
         throw new Error(`Audit pull failed (${pullRes.status}): ${await pullRes.text()}`);
       }
       const data = (await pullRes.json()) as {
-        receipts: string[];
-        headSeq: number;
-        headHash: string | null;
+        receipts: unknown;
+        headSeq: unknown;
+        headHash: unknown;
       };
+      if (!data || typeof data !== "object" || !Array.isArray(data.receipts)) {
+        throw new Error("Invalid audit receipts response: receipts must be an array");
+      }
 
-      const pinnedHead =
-        opts.pinnedSeq && opts.pinnedHash
-          ? { seq: parsePositiveInt(opts.pinnedSeq, "pinned-seq"), hash: opts.pinnedHash }
-          : undefined;
       const chain = await verifyReceiptChain({
-        receiptJwsList: data.receipts,
+        receiptJwsList: data.receipts as string[],
         stationPublicKey: stationCert.publicKey,
         expectedStationKid: stationCert.kid,
+        expectedSheriffKid: sheriffKey.kid,
+        startAfter,
         pinnedHead,
       });
+      if (data.headSeq !== chain.headSeq || data.headHash !== chain.headHash) {
+        throw new Error(
+          `Audit response head mismatch: server reported (${String(data.headSeq)}, ${String(data.headHash)}), verified (${chain.headSeq}, ${String(chain.headHash)})`,
+        );
+      }
       outputJson({
         verified: true,
         count: chain.receipts.length,
