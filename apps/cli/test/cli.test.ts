@@ -585,6 +585,36 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
         assert.equal(existsSync(outFile), false);
       }
 
+      // Existing 0-byte and whitespace-only --prev-bcrl files must also fail closed
+      const emptyBcrlFile = join(dir, "empty.crl.jws");
+      const whitespaceBcrlFile = join(dir, "whitespace.crl.jws");
+      writeFileSync(emptyBcrlFile, "");
+      writeFileSync(whitespaceBcrlFile, "   \n\t  ");
+      for (const [label, badFile] of [
+        ["zero-byte", emptyBcrlFile],
+        ["whitespace", whitespaceBcrlFile],
+      ] as const) {
+        const outFile = join(dir, `bcrl-${label}.jws`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "bcrl", "issue",
+                "--key", join(pkiDir, "sheriff-sign.key.json"),
+                "--cert", join(pkiDir, "sheriff-sign.pem"),
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--crl-version", "2",
+                "--prev-bcrl", badFile,
+                "--revoke", "badge-new",
+                "--out", outFile,
+              ],
+              env,
+            ),
+          /JWS|compact|non-empty/i,
+        );
+        assert.equal(existsSync(outFile), false);
+      }
+
       // Happy paths: omitting optional flag or passing an existing file still works
       const revokeOkOut = join(dir, "revoke-ok.crl");
       const revokeOk = await runCli(

@@ -472,7 +472,7 @@ export function buildCli(): Command {
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
       let previousBcrl;
       const prevText = readOptionalText(opts.prevBcrl);
-      if (prevText) {
+      if (prevText !== undefined) {
         const c = parseCertificate(sheriffCertPem);
         const pub = await importSigningPublicKeySpki(new Uint8Array(c.publicKey.rawData));
         previousBcrl = await verifyBadgeCrl({
