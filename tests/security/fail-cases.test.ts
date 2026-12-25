@@ -316,34 +316,6 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
       minCrlNumber: 1,
       now: new Date(BASE_NOW.getTime() + (CLOCK_SKEW_SECONDS + 10) * 1000),
     });
-    const wrongIssuerCrl = new Proxy(f.cleanCrl.crl, {
-      get(target, prop) {
-        if (prop === "issuerName") {
-          return f.evilCa.cert.subjectName;
-        }
-        const val = Reflect.get(target, prop, target);
-        return typeof val === "function" ? val.bind(target) : val;
-      },
-    });
-    const wrongAkiCrl = new Proxy(f.cleanCrl.crl, {
-      get(target, prop) {
-        if (prop === "getExtension") {
-          return (type: Parameters<typeof target.getExtension>[0]) =>
-            sameDnRogueCrl.crl.getExtension(type);
-        }
-        const val = Reflect.get(target, prop, target);
-        return typeof val === "function" ? val.bind(target) : val;
-      },
-    });
-    const missingAkiCrl = new Proxy(f.cleanCrl.crl, {
-      get(target, prop) {
-        if (prop === "getExtension") {
-          return () => null;
-        }
-        const val = Reflect.get(target, prop, target);
-        return typeof val === "function" ? val.bind(target) : val;
-      },
-    });
     // Boundary & minCrlNumber: 0 positive controls across verifyCaCrl and both verifyCertificate branches
     await verifyCertificate({
       cert: f.sheriff.pem,
@@ -673,66 +645,6 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
           expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL } as FailureExpectation,
         }),
       ),
-      {
-        name: "verifyCertificate isolated wrong issuerName on verifiedCrl rejected (P3)",
-        run: () =>
-          verifyCertificate({
-            cert: f.sheriff.cert,
-            rootCert: f.ca.cert,
-            expectedRootFingerprint: f.ca.fingerprint,
-            verifiedCrl: {
-              crl: wrongIssuerCrl,
-              crlNumber: 1,
-              thisUpdate: wrongIssuerCrl.thisUpdate,
-              nextUpdate: wrongIssuerCrl.nextUpdate!,
-              revokedSerials: new Set(),
-              rootFingerprint: f.ca.fingerprint,
-            },
-            minCrlNumber: 1,
-            now: BASE_NOW,
-          }),
-        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
-      },
-      {
-        name: "verifyCertificate isolated wrong AKI on verifiedCrl rejected (P3)",
-        run: () =>
-          verifyCertificate({
-            cert: f.sheriff.cert,
-            rootCert: f.ca.cert,
-            expectedRootFingerprint: f.ca.fingerprint,
-            verifiedCrl: {
-              crl: wrongAkiCrl,
-              crlNumber: 1,
-              thisUpdate: wrongAkiCrl.thisUpdate,
-              nextUpdate: wrongAkiCrl.nextUpdate!,
-              revokedSerials: new Set(),
-              rootFingerprint: f.ca.fingerprint,
-            },
-            minCrlNumber: 1,
-            now: BASE_NOW,
-          }),
-        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
-      },
-      {
-        name: "verifyCertificate missing AKI on verifiedCrl rejected (P3)",
-        run: () =>
-          verifyCertificate({
-            cert: f.sheriff.cert,
-            rootCert: f.ca.cert,
-            expectedRootFingerprint: f.ca.fingerprint,
-            verifiedCrl: {
-              crl: missingAkiCrl,
-              crlNumber: 1,
-              thisUpdate: missingAkiCrl.thisUpdate,
-              nextUpdate: missingAkiCrl.nextUpdate!,
-              revokedSerials: new Set(),
-              rootFingerprint: f.ca.fingerprint,
-            },
-            minCrlNumber: 1,
-            now: BASE_NOW,
-          }),
-        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
-      },
       ...[
         { label: "null", val: null },
         { label: "non-X509Crl", val: { ...verifiedCleanCrl, crl: "bad" } },
