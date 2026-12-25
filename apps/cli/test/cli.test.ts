@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -452,6 +452,178 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
       assert.equal(rotOut.crlNumber, 2);
       assert.equal(rotOut.role, "deputy");
       assert.equal(rotOut.purpose, "sign");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when --prev-crl or --prev-bcrl is missing or empty", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "deputy-cli-prev-"));
+    const pkiDir = join(dir, "pki");
+    const missingPrev = join(dir, "does-not-exist.crl");
+    const env = {
+      DEPUTY_CA_PW: "ca-pass-123",
+      DEPUTY_ACTOR_PW: "actor-pass-123",
+    };
+
+    try {
+      await runCli(
+        ["ca", "init", "--cn", "Deputy Root", "--out", pkiDir, "--password-env", "DEPUTY_CA_PW"],
+        env,
+      );
+      await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "alice",
+          "--role", "sheriff",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      const deputyIssued = await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "bob",
+          "--role", "deputy",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      const serial = deputyIssued.signSerial as string;
+
+      // Missing and empty --prev-crl on ca revoke must fail closed without writing output
+      for (const [label, badPrev] of [
+        ["missing", missingPrev],
+        ["empty", ""],
+      ] as const) {
+        const outFile = join(dir, `revoke-${label}.crl`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "ca", "revoke",
+                "--ca-key", join(pkiDir, "ca.key.json"),
+                "--ca-cert", join(pkiDir, "ca.pem"),
+                "--ca-password-env", "DEPUTY_CA_PW",
+                "--serial", serial,
+                "--crl-number", "2",
+                "--prev-crl", badPrev,
+                "--out", outFile,
+              ],
+              env,
+            ),
+          /ENOENT/,
+        );
+        assert.equal(existsSync(outFile), false);
+      }
+
+      // Missing and empty --prev-crl on ca rotate must fail closed without writing output
+      for (const [label, badPrev] of [
+        ["missing", missingPrev],
+        ["empty", ""],
+      ] as const) {
+        const outDir = join(dir, `rotate-${label}`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "ca", "rotate",
+                "--ca-key", join(pkiDir, "ca.key.json"),
+                "--ca-cert", join(pkiDir, "ca.pem"),
+                "--ca-password-env", "DEPUTY_CA_PW",
+                "--old-cert", join(pkiDir, "deputy-sign.pem"),
+                "--out", outDir,
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--crl-number", "2",
+                "--prev-crl", badPrev,
+              ],
+              env,
+            ),
+          /ENOENT/,
+        );
+        assert.equal(existsSync(outDir), false);
+      }
+
+      // Missing and empty --prev-bcrl on bcrl issue must fail closed without writing output
+      for (const [label, badPrev] of [
+        ["missing", missingPrev],
+        ["empty", ""],
+      ] as const) {
+        const outFile = join(dir, `bcrl-${label}.jws`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "bcrl", "issue",
+                "--key", join(pkiDir, "sheriff-sign.key.json"),
+                "--cert", join(pkiDir, "sheriff-sign.pem"),
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--crl-version", "2",
+                "--prev-bcrl", badPrev,
+                "--out", outFile,
+              ],
+              env,
+            ),
+          /ENOENT/,
+        );
+        assert.equal(existsSync(outFile), false);
+      }
+
+      // Happy paths: omitting optional flag or passing an existing file still works
+      const revokeOkOut = join(dir, "revoke-ok.crl");
+      const revokeOk = await runCli(
+        [
+          "ca", "revoke",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--serial", serial,
+          "--crl-number", "2",
+          "--out", revokeOkOut,
+        ],
+        env,
+      );
+      assert.equal(revokeOk.crlNumber, 2);
+      assert.equal(existsSync(revokeOkOut), true);
+
+      const bcrlV1Out = join(dir, "bcrl-v1.jws");
+      const bcrlV2Out = join(dir, "bcrl-v2.jws");
+      const bcrlV1 = await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "1",
+          "--revoke", "badge-1",
+          "--out", bcrlV1Out,
+        ],
+        env,
+      );
+      assert.equal(bcrlV1.revokedCount, 1);
+      const bcrlV2 = await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "2",
+          "--prev-bcrl", bcrlV1Out,
+          "--revoke", "badge-2",
+          "--out", bcrlV2Out,
+        ],
+        env,
+      );
+      assert.equal(bcrlV2.version, 2);
+      assert.equal(bcrlV2.revokedCount, 2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

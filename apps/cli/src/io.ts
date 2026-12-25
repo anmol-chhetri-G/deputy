@@ -5,7 +5,6 @@
 
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -40,7 +39,7 @@ export function writePublicFileAtomic(
 }
 
 export function readOptionalText(filePath: string | undefined): string | undefined {
-  if (!filePath || !existsSync(filePath)) {
+  if (filePath === undefined) {
     return undefined;
   }
   return readFileSync(filePath, "utf8");
