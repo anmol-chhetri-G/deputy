@@ -73,7 +73,6 @@ export interface StationConfig {
   readonly getBadgeCrlJws: (
     sheriffKid: string,
   ) => string | undefined | Promise<string | undefined>;
-  readonly requireBadgeCrl?: boolean;
   readonly challengeCacheOptions?: ChallengeCacheOptions;
   readonly maxJsonBodyBytes?: string | number;
   readonly now?: () => Date;
@@ -186,7 +185,6 @@ function parseOuterRequestBody(body: unknown): {
 export function createStation(config: StationConfig): StationInstance {
   const challengeCache = new ChallengeCache(config.challengeCacheOptions);
   const stationCertDerB64 = bytesToBase64(config.stationCertRawDer);
-  const requireBadgeCrl = config.requireBadgeCrl ?? true;
   const getNow = config.now ?? (() => new Date());
   const challengeTtlSeconds = Math.ceil(challengeCache.ttlMs / 1000);
 
@@ -418,25 +416,23 @@ export function createStation(config: StationConfig): StationInstance {
         });
 
         const bcrlJws = await config.getBadgeCrlJws(sheriffCert.kid);
-        let verifiedBcrl;
-        if (bcrlJws) {
-          // Always peek with 4 MiB BCRL limit
-          peekJwsHeader(bcrlJws, { maxLength: DEFAULT_BADGE_CRL_MAX_JWS_LENGTH });
-          const minVersion = config.store.getCrlWatermark(`bcrl:${sheriffCert.kid}`);
-          verifiedBcrl = await verifyBadgeCrl({
-            bcrlJws,
-            sheriffPublicKey: sheriffCert.publicKey,
-            expectedSheriffKid: sheriffCert.kid,
-            minVersion,
-            now,
-          });
-        } else if (requireBadgeCrl) {
+        if (!bcrlJws) {
           throw new StationError(
             "INVALID_BCRL",
             403,
             "Sheriff Badge CRL is unavailable",
           );
         }
+        // Always peek with 4 MiB BCRL limit
+        peekJwsHeader(bcrlJws, { maxLength: DEFAULT_BADGE_CRL_MAX_JWS_LENGTH });
+        const minVersion = config.store.getCrlWatermark(`bcrl:${sheriffCert.kid}`);
+        const verifiedBcrl = await verifyBadgeCrl({
+          bcrlJws,
+          sheriffPublicKey: sheriffCert.publicKey,
+          expectedSheriffKid: sheriffCert.kid,
+          minVersion,
+          now,
+        });
 
         const verifiedBadge = await verifyBadge({
           badgeJws: outer.badgeJws,
@@ -500,7 +496,7 @@ export function createStation(config: StationConfig): StationInstance {
           path: requestPath,
           bodySha256: verifiedReq.bodySha256,
           caCrlNumber: caCrl.crlNumber,
-          bcrlVersion: verifiedBcrl?.version,
+          bcrlVersion: verifiedBcrl.version,
           now,
         });
 

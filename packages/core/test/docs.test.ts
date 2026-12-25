@@ -8,10 +8,12 @@ import {
   computeJwkThumbprint,
   generateSigningKeyPair,
   issueBadge,
+  issueBadgeCrl,
   signDocument,
   signJws,
   utf8Encode,
   verifyBadge,
+  verifyBadgeCrl,
   verifyDocument,
 } from "../src/index.ts";
 import type { DeputyErrorCode } from "../src/index.ts";
@@ -41,11 +43,25 @@ describe("detached document signing (deputy-doc+jws)", () => {
       exp: NOW_SEC + 3600,
       now: NOW,
     });
+    const bcrl = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 1,
+      now: NOW,
+    });
+    const verifiedBcrl = await verifyBadgeCrl({
+      bcrlJws: bcrl.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 1,
+      now: NOW,
+    });
     const verifiedBadge = await verifyBadge({
       badgeJws: badge.jws,
       sheriffPublicKey: sheriff.publicKey,
+      expectedDeputyKid: deputyKid,
       expectedAud: "legal.station.local",
       requiredAction: "doc:sign",
+      verifiedBcrl,
       now: NOW,
     });
 
@@ -188,6 +204,18 @@ describe("detached document signing (deputy-doc+jws)", () => {
       },
     );
 
+    const bcrl = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 1,
+      now: NOW,
+    });
+    const verifiedBcrl = await verifyBadgeCrl({
+      bcrlJws: bcrl.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 1,
+      now: NOW,
+    });
     // Authorizing Badge without matching action rejected
     const wrongActionBadge = await verifyBadge({
       badgeJws: (
@@ -204,8 +232,10 @@ describe("detached document signing (deputy-doc+jws)", () => {
         })
       ).jws,
       sheriffPublicKey: sheriff.publicKey,
+      expectedDeputyKid: deputyKid,
       expectedAud: "legal",
       requiredAction: "doc:read",
+      verifiedBcrl,
       now: NOW,
     });
     await assert.rejects(

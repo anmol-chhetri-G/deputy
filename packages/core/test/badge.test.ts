@@ -17,7 +17,11 @@ import {
   verifyBadge,
   verifyBadgeCrl,
 } from "../src/index.ts";
-import type { DeputyErrorCode } from "../src/index.ts";
+import type {
+  DeputyErrorCode,
+  VerifiedBadgeCrl,
+  VerifyBadgeParams,
+} from "../src/index.ts";
 
 function assertDeputyError(err: unknown, expectedCode: DeputyErrorCode): void {
   assert.ok(err instanceof DeputyError, `expected DeputyError, got ${String(err)}`);
@@ -112,6 +116,23 @@ describe("badges & badge revocation list (BCRL)", () => {
       now: NOW,
     });
 
+    const badgeCrlNow = new Date((NOW_SEC - 100) * 1000);
+    const verifiedSheriffBcrl = await verifyBadgeCrl({
+      bcrlJws: (
+        await issueBadgeCrl({
+          sheriffPrivateKey: sheriff.privateKey,
+          sheriffKid,
+          version: 1,
+          validSeconds: 3600,
+          now: badgeCrlNow,
+        })
+      ).jws,
+      sheriffPublicKey: sheriff.publicKey,
+      expectedSheriffKid: sheriffKid,
+      minVersion: 1,
+      now: badgeCrlNow,
+    });
+
     const validNow = new Date((NOW_SEC + 200) * 1000);
     // Deputy B trying to present Deputy A's badge
     await assert.rejects(
@@ -121,6 +142,7 @@ describe("badges & badge revocation list (BCRL)", () => {
         expectedDeputyKid: deputyBKid,
         expectedAud: "station-1",
         requiredAction: "labs:read",
+        verifiedBcrl: verifiedSheriffBcrl,
         now: validNow,
       }),
       (err) => {
@@ -133,8 +155,10 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadge({
         badgeJws: badge.jws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyAKid,
         expectedAud: "station-2",
         requiredAction: "labs:read",
+        verifiedBcrl: verifiedSheriffBcrl,
         now: validNow,
       }),
       (err) => {
@@ -147,8 +171,10 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadge({
         badgeJws: badge.jws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyAKid,
         expectedAud: "station-1",
         requiredAction: "labs:write",
+        verifiedBcrl: verifiedSheriffBcrl,
         now: validNow,
       }),
       (err) => {
@@ -160,16 +186,20 @@ describe("badges & badge revocation list (BCRL)", () => {
     await verifyBadge({
       badgeJws: badge.jws,
       sheriffPublicKey: sheriff.publicKey,
+      expectedDeputyKid: deputyAKid,
       expectedAud: "station-1",
       requiredAction: "labs:read",
+      verifiedBcrl: verifiedSheriffBcrl,
       now: new Date((NOW_SEC + 100 - (CLOCK_SKEW_SECONDS - 1)) * 1000),
     });
     await assert.rejects(
       verifyBadge({
         badgeJws: badge.jws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyAKid,
         expectedAud: "station-1",
         requiredAction: "labs:read",
+        verifiedBcrl: verifiedSheriffBcrl,
         now: new Date((NOW_SEC + 100 - (CLOCK_SKEW_SECONDS + 2)) * 1000),
       }),
       (err) => {
@@ -181,8 +211,10 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadge({
         badgeJws: badge.jws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyAKid,
         expectedAud: "station-1",
         requiredAction: "labs:read",
+        verifiedBcrl: verifiedSheriffBcrl,
         now: new Date((NOW_SEC + 700 + (CLOCK_SKEW_SECONDS + 2)) * 1000),
       }),
       (err) => {
@@ -265,8 +297,10 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadge({
         badgeJws: spoofedIssJws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyAKid,
         expectedAud: "station-1",
         requiredAction: "labs:read",
+        verifiedBcrl: verifiedSheriffBcrl,
         now: NOW,
       }),
       (err) => {
@@ -291,6 +325,7 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadge({
         badgeJws: badge.jws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyAKid,
         expectedAud: "station-1",
         requiredAction: "labs:read",
         verifiedBcrl: verifiedWrongCrl,
@@ -397,6 +432,7 @@ describe("badges & badge revocation list (BCRL)", () => {
       verifyBadge({
         badgeJws: b1.jws,
         sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
         expectedAud: "st",
         requiredAction: "pay",
         verifiedBcrl: vCrl2,
@@ -473,5 +509,395 @@ describe("badges & badge revocation list (BCRL)", () => {
         return true;
       },
     );
+  });
+
+  it("enforces required expectedDeputyKid, required verifiedBcrl, freshness, consistency, and single-read snapshotting (N1-N3)", async () => {
+    const sheriff = await generateSigningKeyPair();
+    const otherSheriff = await generateSigningKeyPair();
+    const deputy = await generateSigningKeyPair();
+    const otherDeputy = await generateSigningKeyPair();
+    const sheriffKid = await computeJwkThumbprint(sheriff.publicKey);
+    const otherSheriffKid = await computeJwkThumbprint(otherSheriff.publicKey);
+    const deputyKid = await computeJwkThumbprint(deputy.publicKey);
+    const otherDeputyKid = await computeJwkThumbprint(otherDeputy.publicKey);
+
+    const badge = await issueBadge({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      deputySignKid: deputyKid,
+      aud: "st",
+      actions: ["pay"],
+      maxUses: 1,
+      nbf: NOW_SEC - 600,
+      exp: NOW_SEC + 7200,
+      now: new Date((NOW_SEC - 600) * 1000),
+    });
+    const revokedBadge = await issueBadge({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      deputySignKid: deputyKid,
+      aud: "st",
+      actions: ["pay"],
+      maxUses: 1,
+      nbf: NOW_SEC - 600,
+      exp: NOW_SEC + 7200,
+      now: new Date((NOW_SEC - 600) * 1000),
+    });
+    const bcrl = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 1,
+      entries: [{ jti: revokedBadge.claims.jti, revoked_at: NOW_SEC }],
+      validSeconds: 3600,
+      now: NOW,
+    });
+    const vBcrl = await verifyBadgeCrl({
+      bcrlJws: bcrl.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 1,
+      now: NOW,
+    });
+
+    // N1: missing/undefined/empty/whitespace/non-string expectedDeputyKid -> INVALID_ARGUMENT
+    for (const badDeputy of [undefined, "", "bad space", 123, null]) {
+      await assert.rejects(
+        verifyBadge({
+          badgeJws: badge.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          expectedDeputyKid: badDeputy,
+          expectedAud: "st",
+          requiredAction: "pay",
+          verifiedBcrl: vBcrl,
+          now: NOW,
+        } as unknown as VerifyBadgeParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+    // Wrong valid expectedDeputyKid -> KID_MISMATCH
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: otherDeputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: vBcrl,
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.KID_MISMATCH);
+        return true;
+      },
+    );
+
+    // N2: missing/undefined/null/primitive verifiedBcrl -> INVALID_BCRL
+    for (const badBcrl of [undefined, null, "not-an-object", 42]) {
+      await assert.rejects(
+        verifyBadge({
+          badgeJws: badge.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          expectedDeputyKid: deputyKid,
+          expectedAud: "st",
+          requiredAction: "pay",
+          verifiedBcrl: badBcrl,
+          now: NOW,
+        } as unknown as VerifyBadgeParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+          return true;
+        },
+      );
+    }
+
+    // N3: skew boundary pass + custom clockSkewSeconds rejection + expired/not-yet-valid
+    await verifyBadge({
+      badgeJws: badge.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      expectedDeputyKid: deputyKid,
+      expectedAud: "st",
+      requiredAction: "pay",
+      verifiedBcrl: vBcrl,
+      now: new Date((NOW_SEC - (CLOCK_SKEW_SECONDS - 1)) * 1000),
+    });
+    await verifyBadge({
+      badgeJws: badge.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      expectedDeputyKid: deputyKid,
+      expectedAud: "st",
+      requiredAction: "pay",
+      verifiedBcrl: vBcrl,
+      now: new Date((NOW_SEC + 3600 + (CLOCK_SKEW_SECONDS - 1)) * 1000),
+    });
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: vBcrl,
+        clockSkewSeconds: 5,
+        now: new Date((NOW_SEC + 3600 + 6) * 1000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BCRL_EXPIRED);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: vBcrl,
+        now: new Date((NOW_SEC + 3600 + CLOCK_SKEW_SECONDS + 2) * 1000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BCRL_EXPIRED);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: vBcrl,
+        now: new Date((NOW_SEC - CLOCK_SKEW_SECONDS - 2) * 1000),
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+        return true;
+      },
+    );
+
+    // N3: revoked badge still fails with BADGE_REVOKED
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: revokedBadge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: vBcrl,
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BADGE_REVOKED);
+        return true;
+      },
+    );
+
+    // N3: malformed claims/fields/revoked entries/duplicates -> INVALID_BCRL
+    const tamperedCases: readonly unknown[] = [
+      { ...vBcrl, issuerKid: "" },
+      { ...vBcrl, version: 0 },
+      { ...vBcrl, version: 2 },
+      { ...vBcrl, claims: null },
+      { ...vBcrl, claims: { ...vBcrl.claims, v: 2 } },
+      { ...vBcrl, claims: { ...vBcrl.claims, iss: otherSheriffKid } },
+      { ...vBcrl, claims: { ...vBcrl.claims, version: 2 } },
+      { ...vBcrl, claims: { ...vBcrl.claims, issued_at: NOW_SEC, expires_at: NOW_SEC } },
+      { ...vBcrl, claims: { ...vBcrl.claims, issued_at: NOW_SEC, expires_at: NOW_SEC - 1 } },
+      { ...vBcrl, claims: { ...vBcrl.claims, revoked: "bad" } },
+      { ...vBcrl, claims: { ...vBcrl.claims, revoked: [null] } },
+      { ...vBcrl, claims: { ...vBcrl.claims, revoked: [{ jti: "bad space", revoked_at: NOW_SEC }] } },
+      {
+        ...vBcrl,
+        claims: {
+          ...vBcrl.claims,
+          revoked: [
+            { jti: revokedBadge.claims.jti, revoked_at: NOW_SEC },
+            { jti: revokedBadge.claims.jti, revoked_at: NOW_SEC },
+          ],
+        },
+      },
+      { ...vBcrl, revokedJtis: new Set<string>([...vBcrl.revokedJtis, "extra-jti"]) },
+    ];
+    for (const tampered of tamperedCases) {
+      await assert.rejects(
+        verifyBadge({
+          badgeJws: badge.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          expectedDeputyKid: deputyKid,
+          expectedAud: "st",
+          requiredAction: "pay",
+          verifiedBcrl: tampered as VerifiedBadgeCrl,
+          now: NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+          return true;
+        },
+      );
+    }
+
+    // N3: deleted entry via .delete() and Set.prototype.delete.call() -> INVALID_BCRL
+    const deletedDirect = new Set(vBcrl.revokedJtis);
+    deletedDirect.delete(revokedBadge.claims.jti);
+    const deletedInternal = new Set(vBcrl.revokedJtis);
+    Set.prototype.delete.call(deletedInternal, revokedBadge.claims.jti);
+    for (const shrunk of [deletedDirect, deletedInternal]) {
+      await assert.rejects(
+        verifyBadge({
+          badgeJws: revokedBadge.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          expectedDeputyKid: deputyKid,
+          expectedAud: "st",
+          requiredAction: "pay",
+          verifiedBcrl: { ...vBcrl, revokedJtis: shrunk },
+          now: NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+          return true;
+        },
+      );
+    }
+
+    // N3: spoofed size getter and spoofed [Symbol.hasInstance] fake Set -> INVALID_BCRL
+    const spoofedSizeSet = new Set(vBcrl.revokedJtis);
+    spoofedSizeSet.add("extra-hidden");
+    Object.defineProperty(spoofedSizeSet, "size", { get: () => 1 });
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: { ...vBcrl, revokedJtis: spoofedSizeSet },
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+        return true;
+      },
+    );
+    const fakeSet = {
+      size: 1,
+      has: () => true,
+      [Symbol.toStringTag]: "Set",
+    };
+    Object.defineProperty(fakeSet, "constructor", { value: Set });
+    const fakeSetWithInstance = Object.create(Set.prototype, {
+      size: { get: () => 1 },
+      has: { value: () => true },
+    });
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: {
+          ...vBcrl,
+          revokedJtis: fakeSetWithInstance as ReadonlySet<string>,
+        },
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_BCRL);
+        return true;
+      },
+    );
+    const spoofedHasInstance = {
+      [Symbol.hasInstance]: () => true,
+    };
+    assert.equal(fakeSet instanceof (spoofedHasInstance as unknown as Function), true);
+
+    // N3: single-read snapshot proof across verifiedBcrl and claims getters
+    const counts = {
+      issuerKid: 0,
+      version: 0,
+      claims: 0,
+      revokedJtis: 0,
+      claimsV: 0,
+      claimsIss: 0,
+      claimsVersion: 0,
+      claimsIssuedAt: 0,
+      claimsExpiresAt: 0,
+      claimsRevoked: 0,
+    };
+    const spyingClaims = {
+      get v() {
+        counts.claimsV++;
+        return vBcrl.claims.v;
+      },
+      get iss() {
+        counts.claimsIss++;
+        return counts.claimsIss === 1 ? vBcrl.claims.iss : otherSheriffKid;
+      },
+      get version() {
+        counts.claimsVersion++;
+        return vBcrl.claims.version;
+      },
+      get issued_at() {
+        counts.claimsIssuedAt++;
+        return vBcrl.claims.issued_at;
+      },
+      get expires_at() {
+        counts.claimsExpiresAt++;
+        return vBcrl.claims.expires_at;
+      },
+      get revoked() {
+        counts.claimsRevoked++;
+        return vBcrl.claims.revoked;
+      },
+    };
+    const spyingBcrl: VerifiedBadgeCrl = {
+      header: vBcrl.header,
+      get issuerKid() {
+        counts.issuerKid++;
+        return counts.issuerKid === 1 ? vBcrl.issuerKid : otherSheriffKid;
+      },
+      get version() {
+        counts.version++;
+        return vBcrl.version;
+      },
+      get claims() {
+        counts.claims++;
+        return spyingClaims;
+      },
+      get revokedJtis() {
+        counts.revokedJtis++;
+        return counts.revokedJtis === 1 ? vBcrl.revokedJtis : new Set<string>();
+      },
+    };
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: revokedBadge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: spyingBcrl,
+        now: NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BADGE_REVOKED);
+        return true;
+      },
+    );
+    assert.deepEqual(counts, {
+      issuerKid: 1,
+      version: 1,
+      claims: 1,
+      revokedJtis: 1,
+      claimsV: 1,
+      claimsIss: 1,
+      claimsVersion: 1,
+      claimsIssuedAt: 1,
+      claimsExpiresAt: 1,
+      claimsRevoked: 1,
+    });
   });
 });

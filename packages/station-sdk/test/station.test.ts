@@ -562,6 +562,26 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       const auditRollbackJson = (await auditRollbackRes.json()) as { error: string };
       assert.equal(auditRollbackJson.error, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
       assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
+
+      // Missing Sheriff Badge CRL fails closed with 403 INVALID_BCRL and burns 0 uses
+      h.setCaCrlPem(h.caCrl2.pem);
+      h.setBcrl(h.sheriff.kid, undefined);
+      const ch3 = await h.fetchChallenge();
+      const missingBcrlReq = await h.buildRequest({
+        badgeJws: rollbackBadge.jws,
+        challengeJws: ch3.data.challengeJws,
+        nonce: ch3.data.nonce,
+      });
+      const rMissingBcrl = await fetch(`${h.baseUrl}/payroll/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(missingBcrlReq.payload),
+      });
+      assert.equal(rMissingBcrl.status, 403);
+      const rMissingBcrlJson = (await rMissingBcrl.json()) as { error: string };
+      assert.equal(rMissingBcrlJson.error, DEPUTY_ERROR_CODES.INVALID_BCRL);
+      assert.equal(h.store.getBadgeUseCount(rollbackBadge.claims.jti), 0);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 1);
     } finally {
       await h.close();
     }
