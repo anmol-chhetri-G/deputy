@@ -1529,6 +1529,166 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     );
   });
 
+  it("cross-checks VerifiedCrl crlNumber and revokedSerials against embedded X509Crl (P3-2)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const goodKeys = await generateSigningKeyPair();
+    const revokedKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const goodLeaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: goodKeys.publicKey,
+      commonName: "good-alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const revokedLeaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: revokedKeys.publicKey,
+      commonName: "revoked-bob",
+      role: "deputy",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const emptyCrl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const revokingCrl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      entries: [{ serialNumber: revokedLeaf.serialNumber, reason: X509CrlReason.keyCompromise }],
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const vcrlEmpty = await verifyCaCrl({
+      crl: emptyCrl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    const vcrlRevoking = await verifyCaCrl({
+      crl: revokingCrl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+
+    // Happy path: valid vcrl passes non-revoked leaf and still rejects revoked leaf with CERT_REVOKED
+    await verifyCertificate({
+      cert: goodLeaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      verifiedCrl: vcrlRevoking,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      verifyCertificate({
+        cert: revokedLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: vcrlRevoking,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+
+    // Forged crlNumber (99 wrapping CRL #1) fails INVALID_CRL before CRL_ROLLBACK
+    await assert.rejects(
+      verifyCertificate({
+        cert: goodLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: { ...vcrlEmpty, crlNumber: 99 },
+        minCrlNumber: 5,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Swapping embedded crl to a revoking CRL with same dates while keeping empty revokedSerials fails INVALID_CRL
+    assert.equal(revokingCrl1.crl.thisUpdate.getTime(), emptyCrl1.crl.thisUpdate.getTime());
+    assert.equal(revokingCrl1.crl.nextUpdate!.getTime(), emptyCrl1.crl.nextUpdate!.getTime());
+    await assert.rejects(
+      verifyCertificate({
+        cert: revokedLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: { ...vcrlEmpty, crl: revokingCrl1.crl },
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Internal-slot deletion via Set.prototype.delete.call fails INVALID_CRL
+    const vcrlDeleted = await verifyCaCrl({
+      crl: revokingCrl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    Set.prototype.delete.call(vcrlDeleted.revokedSerials, revokedLeaf.serialNumber);
+    await assert.rejects(
+      verifyCertificate({
+        cert: revokedLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: vcrlDeleted,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Internal-slot injection via Set.prototype.add.call fails INVALID_CRL
+    const vcrlAdded = await verifyCaCrl({
+      crl: emptyCrl1.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    Set.prototype.add.call(vcrlAdded.revokedSerials, "deadbeef");
+    await assert.rejects(
+      verifyCertificate({
+        cert: goodLeaf.cert,
+        rootCert: ca.cert,
+        expectedRootFingerprint: ca.fingerprint,
+        verifiedCrl: vcrlAdded,
+        minCrlNumber: 1,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+  });
+
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
     const caKeys = await generateSigningKeyPair();
     const oldKeys = await generateSigningKeyPair();

@@ -1292,7 +1292,7 @@ export async function verifyCaCrl(
     crlNumber,
     thisUpdate: new Date(crl.thisUpdate.getTime()),
     nextUpdate: new Date(crl.nextUpdate.getTime()),
-    // Note: Set.prototype.delete.call(...) on internal slots is covered by P3-2's crl.entries cross-check.
+    // Note: Set.prototype.delete.call(...) on internal slots is caught by crl.entries cross-check in verifyCertificate.
     revokedSerials: freezeSet(revokedSerials),
     rootFingerprint,
   };
@@ -1445,6 +1445,46 @@ export async function verifyCertificate(
       throw new DeputyError(
         DEPUTY_ERROR_CODES.INVALID_CRL,
         "Verified CRL number must be a positive safe integer",
+      );
+    }
+    const embeddedCrlNumber = decodeCrlNumberExtension(params.verifiedCrl.crl);
+    if (embeddedCrlNumber !== params.verifiedCrl.crlNumber) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Verified CRL number does not match embedded X509Crl cRLNumber extension",
+      );
+    }
+    const entries = params.verifiedCrl.crl.entries;
+    if (!Array.isArray(entries)) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Verified CRL entries must be an array",
+      );
+    }
+    const expectedSerials = new Set<string>();
+    for (const entry of entries) {
+      let normalized: string;
+      try {
+        normalized = normalizeSerialHex(entry.serialNumber);
+      } catch (cause) {
+        throw new DeputyError(
+          DEPUTY_ERROR_CODES.INVALID_CRL,
+          "Verified CRL entry has an invalid serial number",
+          { cause },
+        );
+      }
+      if (!params.verifiedCrl.revokedSerials.has(normalized)) {
+        throw new DeputyError(
+          DEPUTY_ERROR_CODES.INVALID_CRL,
+          "Verified CRL revokedSerials does not match embedded X509Crl entries",
+        );
+      }
+      expectedSerials.add(normalized);
+    }
+    if (expectedSerials.size !== params.verifiedCrl.revokedSerials.size) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Verified CRL revokedSerials does not match embedded X509Crl entries",
       );
     }
     if (params.verifiedCrl.crlNumber < minCrlNumber) {
