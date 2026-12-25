@@ -1859,6 +1859,103 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     );
   });
 
+  it("normalizes and guards expectedRootFingerprint against non-string inputs (P3-4)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const leafKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "CA", keyPair: caKeys, now: BASE_NOW });
+    const leaf = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: leafKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const crl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+
+    // Mixed-case valid 64-hex expectedRootFingerprint still passes and normalizes to lowercase
+    const mixedPin = ca.fingerprint
+      .split("")
+      .map((ch, i) => (i % 2 === 0 ? ch.toUpperCase() : ch))
+      .join("");
+    const vcrl = await verifyCaCrl({
+      crl: crl.pem,
+      rootCert: ca.cert,
+      expectedRootFingerprint: mixedPin,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    assert.equal(vcrl.rootFingerprint, ca.fingerprint);
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: mixedPin,
+      crl: crl.pem,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+    await verifyCertificate({
+      cert: leaf.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: mixedPin,
+      verifiedCrl: vcrl,
+      minCrlNumber: 1,
+      now: BASE_NOW,
+    });
+
+    // Non-string expectedRootFingerprint rejects with INVALID_ARGUMENT (never raw TypeError)
+    for (const badPin of [undefined, null, 123, {}]) {
+      await assert.rejects(
+        verifyCaCrl({
+          crl: crl.pem,
+          rootCert: ca.cert,
+          expectedRootFingerprint: badPin as unknown as string,
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: badPin as unknown as string,
+          crl: crl.pem,
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyCertificate({
+          cert: leaf.cert,
+          rootCert: ca.cert,
+          expectedRootFingerprint: badPin as unknown as string,
+          verifiedCrl: vcrl,
+          minCrlNumber: 1,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+  });
+
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
     const caKeys = await generateSigningKeyPair();
     const oldKeys = await generateSigningKeyPair();

@@ -638,6 +638,23 @@ function readFiniteDateMs(value: unknown): number | null {
   }
 }
 
+function normalizeRootFingerprint(
+  pin: unknown,
+  errorCode:
+    | typeof DEPUTY_ERROR_CODES.INVALID_ARGUMENT
+    | typeof DEPUTY_ERROR_CODES.INVALID_CRL,
+  message: string,
+): string {
+  if (typeof pin !== "string") {
+    throw new DeputyError(errorCode, message);
+  }
+  const normalized = pin.toLowerCase();
+  if (normalized.length !== 64 || !HEX_RE.test(normalized)) {
+    throw new DeputyError(errorCode, message);
+  }
+  return normalized;
+}
+
 function assertVerifiedCrlFreshAndBound(
   verifiedCrl: VerifiedCrl,
   rootCert: X509Certificate,
@@ -664,19 +681,11 @@ function assertVerifiedCrlFreshAndBound(
       "Verified CRL must contain a parsed X509Crl instance",
     );
   }
-  if (typeof rawRootFingerprint !== "string") {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_CRL,
-      "Verified CRL rootFingerprint must be a 64-char SHA-256 hex string",
-    );
-  }
-  const vcrlPin = rawRootFingerprint.toLowerCase();
-  if (vcrlPin.length !== 64 || !HEX_RE.test(vcrlPin)) {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_CRL,
-      "Verified CRL rootFingerprint must be a 64-char SHA-256 hex string",
-    );
-  }
+  const vcrlPin = normalizeRootFingerprint(
+    rawRootFingerprint,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "Verified CRL rootFingerprint must be a 64-char SHA-256 hex string",
+  );
   const crlThisMs = readFiniteDateMs(crl.thisUpdate);
   const crlNextMs = readFiniteDateMs(crl.nextUpdate);
   const outerThisMs = readFiniteDateMs(outerThisUpdate);
@@ -799,13 +808,11 @@ async function verifyRootCertificate(
   rootPublicKey: CryptoKey;
   rootFingerprint: string;
 }> {
-  const normalizedPin = expectedRootFingerprint.toLowerCase();
-  if (normalizedPin.length !== 64 || !HEX_RE.test(normalizedPin)) {
-    throw new DeputyError(
-      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-      "expectedRootFingerprint must be a 64-char SHA-256 hex string",
-    );
-  }
+  const normalizedPin = normalizeRootFingerprint(
+    expectedRootFingerprint,
+    DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+    "expectedRootFingerprint must be a 64-char SHA-256 hex string",
+  );
 
   const rootCert = parseCertificate(rootInput);
   const actualPin = await getRootFingerprint(rootCert);
