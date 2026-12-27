@@ -469,12 +469,28 @@ describe("Tier 1 end-to-end core protocol flow", () => {
       keyPair: sameDnKeys,
       now: NOW,
     });
+    const sameDnCrl1 = await issueCaCrl({
+      caCert: sameDnCa.cert,
+      caPrivateKey: sameDnKeys.privateKey,
+      crlNumber: 1,
+      now: NOW,
+    });
     const sameDnCrl = await issueCaCrl({
       caCert: sameDnCa.cert,
       caPrivateKey: sameDnKeys.privateKey,
       crlNumber: 2,
+      previousCrl: sameDnCrl1.crl,
       now: NOW,
     });
+    await assert.rejects(
+      issueCaCrl({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        crlNumber: 2,
+        now: NOW,
+      }),
+      (err) => err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.INVALID_CRL,
+    );
     const verifiedSameDnCrl = await verifyCaCrl({
       crl: sameDnCrl.pem,
       rootCert: sameDnCa.pem,

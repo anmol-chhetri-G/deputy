@@ -615,6 +615,26 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
         assert.equal(existsSync(outFile), false);
       }
 
+      // P4: ca revoke --crl-number 2 without --prev-crl must fail closed without writing output
+      const revokeNoPrevOut = join(dir, "revoke-noprev.crl");
+      await assert.rejects(
+        () =>
+          runCli(
+            [
+              "ca", "revoke",
+              "--ca-key", join(pkiDir, "ca.key.json"),
+              "--ca-cert", join(pkiDir, "ca.pem"),
+              "--ca-password-env", "DEPUTY_CA_PW",
+              "--serial", serial,
+              "--crl-number", "2",
+              "--out", revokeNoPrevOut,
+            ],
+            env,
+          ),
+        /previousCrl is required/,
+      );
+      assert.equal(existsSync(revokeNoPrevOut), false);
+
       // Happy paths: omitting optional flag or passing an existing file still works
       const revokeOkOut = join(dir, "revoke-ok.crl");
       const revokeOk = await runCli(
@@ -625,6 +645,7 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
           "--ca-password-env", "DEPUTY_CA_PW",
           "--serial", serial,
           "--crl-number", "2",
+          "--prev-crl", join(pkiDir, "ca.crl"),
           "--out", revokeOkOut,
         ],
         env,

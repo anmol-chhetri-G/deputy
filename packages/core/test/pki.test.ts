@@ -15,6 +15,7 @@ import {
   X509CertificateGenerator,
   X509CrlGenerator,
 } from "@peculiar/x509";
+import type { X509Certificate } from "@peculiar/x509";
 import {
   CLOCK_SKEW_SECONDS,
   DEPUTY_ERROR_CODES,
@@ -42,7 +43,9 @@ import {
   aesGcmDecrypt,
 } from "../src/index.ts";
 import type {
+  CrlRevocationInput,
   DeputyErrorCode,
+  IssueCaCrlParams,
   VerifiedCrl,
   VerifyCaCrlParams,
   VerifyCertificateParams,
@@ -627,7 +630,7 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     const evilCrl = await issueCaCrl({
       caCert: evilCa.cert,
       caPrivateKey: evilKeys.privateKey,
-      crlNumber: 9,
+      crlNumber: 1,
       now: BASE_NOW,
     });
     await assert.rejects(
@@ -1974,6 +1977,228 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     }
   });
 
+  it("verifies previousCrl, preserves historical metadata, and validates entries in issueCaCrl (P4)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const evilKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({
+      commonName: "CA",
+      keyPair: caKeys,
+      validDays: 365,
+      now: BASE_NOW,
+    });
+    const evilCa = await createRootCa({
+      commonName: "Evil CA",
+      keyPair: evilKeys,
+      validDays: 365,
+      now: BASE_NOW,
+    });
+    const caSki = ca.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const evilSki = evilCa.cert.getExtension(SubjectKeyIdentifierExtension)!;
+
+    // crlNumber > 1 without previousCrl -> INVALID_CRL
+    await assert.rejects(
+      issueCaCrl({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        crlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // previousCrl: null (and wrong type) -> INVALID_CRL (never raw TypeError)
+    for (const badPrev of [null, 123, {}]) {
+      await assert.rejects(
+        issueCaCrl({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          crlNumber: 2,
+          previousCrl: badPrev as unknown as IssueCaCrlParams["previousCrl"],
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+
+    // Wrong-CA / wrong-AKI / bad-signature previousCrl with forged cRLNumber=99 -> INVALID_CRL (not CRL_ROLLBACK)
+    const wrongIssuerPrev99 = await X509CrlGenerator.create(
+      {
+        issuer: evilCa.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: evilKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(evilSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x63])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    const wrongAkiPrev99 = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(evilSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x63])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    const wrongSigPrev99 = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        nextUpdate: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: evilKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x63])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    for (const forgedPrev of [wrongIssuerPrev99, wrongAkiPrev99, wrongSigPrev99]) {
+      await assert.rejects(
+        issueCaCrl({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          crlNumber: 2,
+          previousCrl: forgedPrev,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+          return true;
+        },
+      );
+    }
+
+    // previousCrl missing nextUpdate -> INVALID_CRL
+    const noNextUpdatePrev = await X509CrlGenerator.create(
+      {
+        issuer: ca.cert.subjectName,
+        thisUpdate: BASE_NOW,
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+          new Extension(OID_CRL_NUMBER, false, new Uint8Array([0x02, 0x01, 0x01])),
+        ],
+      },
+      globalThis.crypto,
+    );
+    await assert.rejects(
+      issueCaCrl({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        crlNumber: 2,
+        previousCrl: noNextUpdatePrev,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // Expired previousCrl rotates forward cleanly and preserves historical metadata
+    const crl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 1,
+      entries: [
+        {
+          serialNumber: "0A",
+          revocationDate: BASE_NOW,
+          reason: X509CrlReason.keyCompromise,
+        },
+      ],
+      now: BASE_NOW,
+    });
+    const laterNow = new Date(BASE_NOW.getTime() + 10 * 86_400_000);
+    const crl2 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 2,
+      previousCrl: crl1.pem,
+      entries: [
+        {
+          serialNumber: "000a",
+          revocationDate: laterNow,
+          reason: X509CrlReason.affiliationChanged,
+        },
+        {
+          serialNumber: "0b",
+          revocationDate: laterNow,
+          reason: X509CrlReason.superseded,
+        },
+      ],
+      now: laterNow,
+    });
+    const preserved = crl2.crl.findRevoked("0a");
+    assert.ok(preserved);
+    assert.equal(preserved.reason, X509CrlReason.keyCompromise);
+    assert.equal(preserved.revocationDate.getTime(), BASE_NOW.getTime());
+    const added = crl2.crl.findRevoked("0b");
+    assert.ok(added);
+    assert.equal(added.reason, X509CrlReason.superseded);
+
+    // crlNumber <= prevNumber -> CRL_ROLLBACK (checked after signature verification)
+    await assert.rejects(
+      issueCaCrl({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        crlNumber: 2,
+        previousCrl: crl2.crl,
+        now: laterNow,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+        return true;
+      },
+    );
+
+    // Invalid params.entries shapes -> INVALID_ARGUMENT (never raw TypeError)
+    const sparseEntries: CrlRevocationInput[] = [];
+    sparseEntries.length = 1;
+    const badEntriesList: readonly unknown[] = [
+      "not-an-array",
+      sparseEntries,
+      [null],
+      [{ serialNumber: 123 }],
+      [{ serialNumber: "0c", revocationDate: "2026-01-01" }],
+      [{ serialNumber: "0c" }, { serialNumber: "000C" }],
+    ];
+    for (const badEntries of badEntriesList) {
+      await assert.rejects(
+        issueCaCrl({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          crlNumber: 1,
+          entries: badEntries as readonly CrlRevocationInput[],
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
+  });
+
   it("rotates identity keys, preserves prior CRL entries, and rejects key reuse", async () => {
     const caKeys = await generateSigningKeyPair();
     const oldKeys = await generateSigningKeyPair();
@@ -2063,6 +2288,350 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
     assert.equal(verifiedNew.kid, rotated.cert.kid);
   });
 
+  it("verifies oldCert, allows expired rotation, and blocks revoked oldCert in rotateIdentityKey (P5-P6)", async () => {
+    const caKeys = await generateSigningKeyPair();
+    const evilKeys = await generateSigningKeyPair();
+    const oldKeys = await generateSigningKeyPair();
+    const newKeys = await generateSigningKeyPair();
+    const encKeys = await generateAgreementKeyPair();
+
+    const ca = await createRootCa({
+      commonName: "CA",
+      keyPair: caKeys,
+      validDays: 365,
+      now: BASE_NOW,
+    });
+    const evilCa = await createRootCa({
+      commonName: "Evil CA",
+      keyPair: evilKeys,
+      validDays: 365,
+      now: BASE_NOW,
+    });
+    const caSki = ca.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const evilSki = evilCa.cert.getExtension(SubjectKeyIdentifierExtension)!;
+    const oldSki = await SubjectKeyIdentifierExtension.create(
+      oldKeys.publicKey,
+      false,
+      globalThis.crypto,
+    );
+    const oldCert = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: oldKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      validDays: 1,
+      now: BASE_NOW,
+    });
+    const initialCrl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+
+    // P5: oldCert null / non-cert -> INVALID_CERT
+    for (const badOld of [null, 123, {}]) {
+      await assert.rejects(
+        rotateIdentityKey({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          oldCert: badOld as unknown as X509Certificate,
+          newPublicKey: newKeys.publicKey,
+          crlNumber: 2,
+          previousCrl: initialCrl.crl,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CERT);
+          return true;
+        },
+      );
+    }
+
+    // P5: wrong-CA (wrong issuer / wrong AKI / bad signature) oldCert -> INVALID_CERT
+    const wrongIssuerOld = await issueIdentityCert({
+      caCert: evilCa.cert,
+      caPrivateKey: evilKeys.privateKey,
+      subjectPublicKey: oldKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: BASE_NOW,
+    });
+    const wrongAkiOld = await X509CertificateGenerator.create(
+      {
+        serialNumber: "1001",
+        subject: [{ CN: ["alice"] }, { O: ["Deputy"] }, { OU: ["sheriff:sign"] }],
+        issuer: ca.cert.subjectName,
+        notBefore: BASE_NOW,
+        notAfter: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        publicKey: oldKeys.publicKey,
+        signingKey: caKeys.privateKey,
+        extensions: [
+          new BasicConstraintsExtension(false, undefined, true),
+          new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
+          oldSki,
+          new AuthorityKeyIdentifierExtension(evilSki.keyId, false),
+        ],
+      },
+      globalThis.crypto,
+    );
+    const wrongSigOld = await X509CertificateGenerator.create(
+      {
+        serialNumber: "1002",
+        subject: [{ CN: ["alice"] }, { O: ["Deputy"] }, { OU: ["sheriff:sign"] }],
+        issuer: ca.cert.subjectName,
+        notBefore: BASE_NOW,
+        notAfter: new Date(BASE_NOW.getTime() + 86_400_000),
+        signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+        publicKey: oldKeys.publicKey,
+        signingKey: evilKeys.privateKey,
+        extensions: [
+          new BasicConstraintsExtension(false, undefined, true),
+          new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
+          oldSki,
+          new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+        ],
+      },
+      globalThis.crypto,
+    );
+    // P5: CA cert, missing BC, non-critical BC, duplicate BC, missing KU -> INVALID_CERT
+    const makeCustomOld = (serialNumber: string, extensions: Extension[]) =>
+      X509CertificateGenerator.create(
+        {
+          serialNumber,
+          subject: [{ CN: ["alice"] }, { O: ["Deputy"] }, { OU: ["sheriff:sign"] }],
+          issuer: ca.cert.subjectName,
+          notBefore: BASE_NOW,
+          notAfter: new Date(BASE_NOW.getTime() + 86_400_000),
+          signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
+          publicKey: oldKeys.publicKey,
+          signingKey: caKeys.privateKey,
+          extensions,
+        },
+        globalThis.crypto,
+      );
+    const noBcOld = await makeCustomOld("1003", [
+      new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
+      oldSki,
+      new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+    ]);
+    const nonCritBcOld = await makeCustomOld("1004", [
+      new BasicConstraintsExtension(false, undefined, false),
+      new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
+      oldSki,
+      new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+    ]);
+    const dupBcOld = await makeCustomOld("1005", [
+      new BasicConstraintsExtension(false, undefined, true),
+      new BasicConstraintsExtension(false, undefined, true),
+      new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
+      oldSki,
+      new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+    ]);
+    const noKuOld = await makeCustomOld("1006", [
+      new BasicConstraintsExtension(false, undefined, true),
+      oldSki,
+      new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+    ]);
+    for (const badOld of [
+      wrongIssuerOld.cert,
+      wrongAkiOld,
+      wrongSigOld,
+      ca.cert,
+      noBcOld,
+      nonCritBcOld,
+      dupBcOld,
+      noKuOld,
+    ]) {
+      await assert.rejects(
+        rotateIdentityKey({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          oldCert: badOld,
+          newPublicKey: newKeys.publicKey,
+          crlNumber: 2,
+          previousCrl: initialCrl.crl,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CERT);
+          return true;
+        },
+      );
+    }
+
+    // P5: non-critical / extra KeyUsage -> INVALID_ROLE_PROFILE
+    const nonCritKuOld = await makeCustomOld("1007", [
+      new BasicConstraintsExtension(false, undefined, true),
+      new KeyUsagesExtension(KeyUsageFlags.digitalSignature, false),
+      oldSki,
+      new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+    ]);
+    const extraKuOld = await makeCustomOld("1008", [
+      new BasicConstraintsExtension(false, undefined, true),
+      new KeyUsagesExtension(
+        KeyUsageFlags.digitalSignature | KeyUsageFlags.keyAgreement,
+        true,
+      ),
+      oldSki,
+      new AuthorityKeyIdentifierExtension(caSki.keyId, false),
+    ]);
+    for (const badKuOld of [nonCritKuOld, extraKuOld]) {
+      await assert.rejects(
+        rotateIdentityKey({
+          caCert: ca.cert,
+          caPrivateKey: caKeys.privateKey,
+          oldCert: badKuOld,
+          newPublicKey: newKeys.publicKey,
+          crlNumber: 2,
+          previousCrl: initialCrl.crl,
+          now: BASE_NOW,
+        }),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE);
+          return true;
+        },
+      );
+    }
+
+    // P5: newPublicKey algorithm mismatch -> INVALID_KEY; key reuse -> INVALID_ARGUMENT
+    await assert.rejects(
+      rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: encKeys.publicKey,
+        crlNumber: 2,
+        previousCrl: initialCrl.crl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_KEY);
+        return true;
+      },
+    );
+    await assert.rejects(
+      rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: oldKeys.publicKey,
+        crlNumber: 2,
+        previousCrl: initialCrl.crl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+        return true;
+      },
+    );
+
+    // P6: missing previousCrl for crlNumber > 1 -> INVALID_CRL; wrong-CA previousCrl -> INVALID_CRL
+    await assert.rejects(
+      rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: newKeys.publicKey,
+        crlNumber: 2,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+    const evilCrl1 = await issueCaCrl({
+      caCert: evilCa.cert,
+      caPrivateKey: evilKeys.privateKey,
+      crlNumber: 1,
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: newKeys.publicKey,
+        crlNumber: 2,
+        previousCrl: evilCrl1.crl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_CRL);
+        return true;
+      },
+    );
+
+    // P6: oldCert already revoked in previousCrl -> CERT_REVOKED (before minting newCert)
+    const revokedOldCrl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 2,
+      previousCrl: initialCrl.crl,
+      entries: [
+        {
+          serialNumber: `00${oldCert.serialNumber}`,
+          revocationDate: BASE_NOW,
+          reason: X509CrlReason.keyCompromise,
+        },
+      ],
+      now: BASE_NOW,
+    });
+    await assert.rejects(
+      rotateIdentityKey({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        oldCert: oldCert.cert,
+        newPublicKey: newKeys.publicKey,
+        crlNumber: 3,
+        previousCrl: revokedOldCrl.crl,
+        now: BASE_NOW,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CERT_REVOKED);
+        return true;
+      },
+    );
+
+    // P5: expired oldCert (and expired previousCrl) still rotates cleanly
+    const laterNow = new Date(BASE_NOW.getTime() + 10 * 86_400_000);
+    const rotatedExpired = await rotateIdentityKey({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      oldCert: oldCert.cert,
+      newPublicKey: newKeys.publicKey,
+      validDays: 30,
+      crlNumber: 2,
+      previousCrl: initialCrl.crl,
+      now: laterNow,
+    });
+    assert.equal(rotatedExpired.revokedSerialNumber, oldCert.serialNumber);
+    assert.equal(rotatedExpired.cert.role, "sheriff");
+    assert.equal(
+      rotatedExpired.crl.crl.entries.find(
+        (e) => e.serialNumber.toLowerCase().replace(/^0+/, "") === oldCert.serialNumber,
+      )?.reason,
+      X509CrlReason.superseded,
+    );
+    const verifiedRotated = await verifyCertificate({
+      cert: rotatedExpired.cert.cert,
+      rootCert: ca.cert,
+      expectedRootFingerprint: ca.fingerprint,
+      crl: rotatedExpired.crl.pem,
+      minCrlNumber: 2,
+      expectedRole: "sheriff",
+      expectedPurpose: "sign",
+      now: laterNow,
+    });
+    assert.equal(verifiedRotated.kid, rotatedExpired.cert.kid);
+  });
+
   it("produces RFC 5280 certs and CRLs verified by openssl CLI", async (t) => {
     try {
       execFileSync("openssl", ["version"], { stdio: "ignore" });
@@ -2088,12 +2657,19 @@ describe("PKI: offline Registry CA, role-minimal X.509, ca.crl, and key rotation
         purpose: "sign",
         now,
       });
+      const initialCrl = await issueCaCrl({
+        caCert: ca.cert,
+        caPrivateKey: caKeys.privateKey,
+        crlNumber: 1,
+        now,
+      });
       const rotated = await rotateIdentityKey({
         caCert: ca.cert,
         caPrivateKey: caKeys.privateKey,
         oldCert: oldCert.cert,
         newPublicKey: newKeys.publicKey,
         crlNumber: 128,
+        previousCrl: initialCrl.crl,
         now,
       });
 

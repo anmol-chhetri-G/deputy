@@ -1135,6 +1135,217 @@ export async function issueIdentityCert(
   };
 }
 
+async function verifyPreviousCaCrl(
+  previousCrlInput: X509Crl | string | Uint8Array,
+  caCert: X509Certificate,
+  caPublicKey: CryptoKey,
+  crlNumber: number,
+): Promise<Map<string, X509CrlEntryParams>> {
+  if (
+    previousCrlInput === null ||
+    (typeof previousCrlInput !== "string" &&
+      !(previousCrlInput instanceof X509Crl) &&
+      !(previousCrlInput instanceof Uint8Array))
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "previousCrl must be an X509Crl, PEM string, or DER Uint8Array",
+    );
+  }
+  const prev = parseCaCrlInput(previousCrlInput);
+  assertEcdsaSha256Algorithm(
+    prev.signatureAlgorithm,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "Previous CA CRL",
+  );
+  if (prev.issuerName.toString() !== caCert.subjectName.toString()) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Previous CA CRL issuer does not match issuing CA subject",
+    );
+  }
+  assertIssuerKeyIdMatches(
+    prev,
+    caCert,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "Previous CA CRL",
+  );
+  const prevThisMs = readFiniteDateMs(prev.thisUpdate);
+  const prevNextMs = readFiniteDateMs(prev.nextUpdate);
+  if (prevThisMs === null || prevNextMs === null || prevNextMs <= prevThisMs) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Previous CA CRL must specify valid thisUpdate and nextUpdate dates",
+    );
+  }
+  const prevNumber = decodeCrlNumberExtension(prev);
+  const prevSigOk = await prev.verify(
+    { publicKey: caPublicKey },
+    getWebCrypto(),
+  );
+  if (!prevSigOk) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Previous CA CRL signature verification failed",
+    );
+  }
+  if (crlNumber <= prevNumber) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.CRL_ROLLBACK,
+      `New cRLNumber (${crlNumber}) must be strictly greater than previous (${prevNumber})`,
+    );
+  }
+  const prevEntries = prev.entries;
+  if (!Array.isArray(prevEntries)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "Previous CA CRL entries must be an array",
+    );
+  }
+  const entryMap = new Map<string, X509CrlEntryParams>();
+  for (const entry of prevEntries) {
+    if (typeof entry !== "object" || entry === null) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Previous CA CRL entry must be an object",
+      );
+    }
+    let normalized: string;
+    try {
+      normalized = normalizeSerialHex(entry.serialNumber);
+    } catch (cause) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Previous CA CRL entry has an invalid serial number",
+        { cause },
+      );
+    }
+    const prevRevMs = readFiniteDateMs(entry.revocationDate);
+    if (prevRevMs === null) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_CRL,
+        "Previous CA CRL entry has an invalid revocationDate",
+      );
+    }
+    // Preserve first entry if duplicate normalized serial appears in previousCrl
+    if (!entryMap.has(normalized)) {
+      entryMap.set(normalized, {
+        serialNumber: formatAsn1PositiveSerialHex(normalized),
+        revocationDate: new Date(prevRevMs),
+        reason: entry.reason,
+      });
+    }
+  }
+  return entryMap;
+}
+
+async function issueCaCrlWithEntries(
+  caCert: X509Certificate,
+  caPrivateKey: CryptoKey,
+  caSkiKeyId: string,
+  crlNumber: number,
+  thisUpdate: Date,
+  validDays: number | undefined,
+  entryMap: Map<string, X509CrlEntryParams>,
+  entriesInput: readonly CrlRevocationInput[] | undefined,
+): Promise<IssuedCrl> {
+  const resolvedValidDays = validatePositiveDays(
+    validDays,
+    DEFAULT_CA_CRL_VALID_DAYS,
+    "validDays",
+  );
+  const nextUpdate = new Date(
+    thisUpdate.getTime() + resolvedValidDays * MS_PER_DAY,
+  );
+  if (entriesInput !== undefined) {
+    if (!Array.isArray(entriesInput)) {
+      throw new DeputyError(
+        DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+        "entries must be an array",
+      );
+    }
+    const seenIncoming = new Set<string>();
+    const len = entriesInput.length;
+    for (let i = 0; i < len; i++) {
+      if (!Object.hasOwn(entriesInput, i)) {
+        throw new DeputyError(
+          DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+          `entries[${i}] is missing`,
+        );
+      }
+      const entry = entriesInput[i];
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        throw new DeputyError(
+          DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+          `entries[${i}] must be an object`,
+        );
+      }
+      const serialRaw = entry.serialNumber;
+      const revDateRaw = entry.revocationDate;
+      const reason = entry.reason;
+      if (typeof serialRaw !== "string") {
+        throw new DeputyError(
+          DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+          `entries[${i}].serialNumber must be a hex string`,
+        );
+      }
+      const normalized = normalizeSerialHex(serialRaw);
+      if (seenIncoming.has(normalized)) {
+        throw new DeputyError(
+          DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+          `Duplicate CRL revocation entry for serial ${normalized}`,
+        );
+      }
+      seenIncoming.add(normalized);
+      let revDate: Date;
+      if (revDateRaw === undefined) {
+        revDate = thisUpdate;
+      } else {
+        const revMs = readFiniteDateMs(revDateRaw);
+        if (revMs === null) {
+          throw new DeputyError(
+            DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+            `entries[${i}].revocationDate must be a valid Date`,
+          );
+        }
+        revDate = new Date(revMs);
+      }
+      // Preserve historical revocation metadata when serial already exists in previousCrl
+      if (!entryMap.has(normalized)) {
+        entryMap.set(normalized, {
+          serialNumber: formatAsn1PositiveSerialHex(normalized),
+          revocationDate: revDate,
+          reason,
+        });
+      }
+    }
+  }
+
+  const crl = await X509CrlGenerator.create(
+    {
+      issuer: caCert.subjectName,
+      thisUpdate,
+      nextUpdate,
+      signingAlgorithm: ECDSA_SHA256,
+      signingKey: caPrivateKey,
+      entries: [...entryMap.values()],
+      extensions: [
+        new AuthorityKeyIdentifierExtension(caSkiKeyId, false),
+        encodeCrlNumberExtension(crlNumber),
+      ],
+    },
+    getWebCrypto(),
+  );
+
+  return {
+    crl,
+    pem: encodeX509CrlPem(crl),
+    crlNumber,
+    thisUpdate,
+    nextUpdate,
+  };
+}
+
 /**
  * Issues a signed RFC 5280 `ca.crl` with a strictly monotonic `cRLNumber`
  * extension (`2.5.29.20`) and mandatory `nextUpdate`. Carries forward all
@@ -1148,7 +1359,15 @@ export async function issueCaCrl(
   const thisUpdate = resolveNow(params.now);
   assertIssuingCaCert(caCert, thisUpdate);
 
-  if (!Number.isSafeInteger(params.crlNumber) || params.crlNumber < 1) {
+  const crlNumber = params.crlNumber;
+  const previousCrlInput = params.previousCrl;
+  const entriesInput = params.entries;
+
+  if (
+    typeof crlNumber !== "number" ||
+    !Number.isSafeInteger(crlNumber) ||
+    crlNumber < 1
+  ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
       "crlNumber must be a positive safe integer",
@@ -1159,7 +1378,6 @@ export async function issueCaCrl(
     DEFAULT_CA_CRL_VALID_DAYS,
     "validDays",
   );
-  const nextUpdate = new Date(thisUpdate.getTime() + validDays * MS_PER_DAY);
 
   const caSki = caCert.getExtension(SubjectKeyIdentifierExtension);
   if (!caSki?.keyId) {
@@ -1169,66 +1387,46 @@ export async function issueCaCrl(
     );
   }
 
-  // Deduplicate by normalized serial while preserving previous revocations
-  const entryMap = new Map<string, X509CrlEntryParams>();
-  if (params.previousCrl !== undefined) {
-    const prev = parseCaCrlInput(params.previousCrl);
-    const prevNumber = decodeCrlNumberExtension(prev);
-    if (params.crlNumber <= prevNumber) {
-      throw new DeputyError(
-        DEPUTY_ERROR_CODES.CRL_ROLLBACK,
-        `New cRLNumber (${params.crlNumber}) must be strictly greater than previous (${prevNumber})`,
-      );
-    }
-    for (const entry of prev.entries) {
-      const normalized = normalizeSerialHex(entry.serialNumber);
-      entryMap.set(normalized, {
-        serialNumber: formatAsn1PositiveSerialHex(normalized),
-        revocationDate: entry.revocationDate,
-        reason: entry.reason,
-      });
-    }
+  if (crlNumber > 1 && previousCrlInput === undefined) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "previousCrl is required when issuing CA CRL with crlNumber > 1",
+    );
   }
 
-  for (const entry of params.entries ?? []) {
-    const normalized = normalizeSerialHex(entry.serialNumber);
-    const revDate = entry.revocationDate ?? thisUpdate;
-    if (!Number.isFinite(revDate.getTime())) {
+  // Deduplicate by normalized serial while preserving verified previous revocations
+  let entryMap = new Map<string, X509CrlEntryParams>();
+  if (previousCrlInput !== undefined) {
+    let caPublicKey: CryptoKey;
+    try {
+      caPublicKey = await importSigningPublicKeySpki(
+        new Uint8Array(caCert.publicKey.rawData),
+      );
+    } catch (cause) {
       throw new DeputyError(
-        DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-        "CRL entry revocationDate must be valid",
+        DEPUTY_ERROR_CODES.INVALID_CERT,
+        "Issuing CA public key must be ECDSA P-256",
+        { cause },
       );
     }
-    entryMap.set(normalized, {
-      serialNumber: formatAsn1PositiveSerialHex(normalized),
-      revocationDate: revDate,
-      reason: entry.reason,
-    });
+    entryMap = await verifyPreviousCaCrl(
+      previousCrlInput,
+      caCert,
+      caPublicKey,
+      crlNumber,
+    );
   }
 
-  const crl = await X509CrlGenerator.create(
-    {
-      issuer: caCert.subjectName,
-      thisUpdate,
-      nextUpdate,
-      signingAlgorithm: ECDSA_SHA256,
-      signingKey: params.caPrivateKey,
-      entries: [...entryMap.values()],
-      extensions: [
-        new AuthorityKeyIdentifierExtension(caSki.keyId, false),
-        encodeCrlNumberExtension(params.crlNumber),
-      ],
-    },
-    getWebCrypto(),
-  );
-
-  return {
-    crl,
-    pem: encodeX509CrlPem(crl),
-    crlNumber: params.crlNumber,
+  return issueCaCrlWithEntries(
+    caCert,
+    params.caPrivateKey,
+    caSki.keyId,
+    crlNumber,
     thisUpdate,
-    nextUpdate,
-  };
+    validDays,
+    entryMap,
+    entriesInput,
+  );
 }
 
 function freezeSet<T>(set: Set<T>): ReadonlySet<T> {
@@ -1560,16 +1758,147 @@ export async function verifyCertificate(
 export async function rotateIdentityKey(
   params: RotateIdentityKeyParams,
 ): Promise<RotatedIdentity> {
-  const oldCert = parseCertificate(params.oldCert);
+  const caPrivateKey = params.caPrivateKey;
+  const oldCertInput = params.oldCert;
+  const newPublicKey = params.newPublicKey;
+  const previousCrlInput = params.previousCrl;
+  const crlNumber = params.crlNumber;
+  const now = resolveNow(params.now);
+
+  assertEcP256Key(caPrivateKey, "ECDSA", "private");
+  const caCert = parseCertificate(params.caCert);
+  assertIssuingCaCert(caCert, now);
+  if (
+    typeof crlNumber !== "number" ||
+    !Number.isSafeInteger(crlNumber) ||
+    crlNumber < 1
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "crlNumber must be a positive safe integer",
+    );
+  }
+  const caSki = caCert.getExtension(SubjectKeyIdentifierExtension);
+  if (!caSki?.keyId) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "CA certificate is missing SubjectKeyIdentifier",
+    );
+  }
+  let caPublicKey: CryptoKey;
+  try {
+    caPublicKey = await importSigningPublicKeySpki(
+      new Uint8Array(caCert.publicKey.rawData),
+    );
+  } catch (cause) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "Issuing CA public key must be ECDSA P-256",
+      { cause },
+    );
+  }
+
+  // P5: verify oldCert against issuing CA (intentionally allows expired oldCert)
+  if (
+    oldCertInput === null ||
+    (typeof oldCertInput !== "string" &&
+      !(oldCertInput instanceof X509Certificate) &&
+      !(oldCertInput instanceof Uint8Array))
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "oldCert must be an X509Certificate, PEM string, or DER Uint8Array",
+    );
+  }
+  const oldCert = parseCertificate(oldCertInput);
+  assertEcdsaSha256Algorithm(
+    oldCert.signatureAlgorithm,
+    DEPUTY_ERROR_CODES.INVALID_CERT,
+    "Old certificate",
+  );
+  if (oldCert.issuerName.toString() !== caCert.subjectName.toString()) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "Old certificate issuer does not match issuing CA subject",
+    );
+  }
+  assertIssuerKeyIdMatches(
+    oldCert,
+    caCert,
+    DEPUTY_ERROR_CODES.INVALID_CERT,
+    "Old certificate",
+  );
+  const oldSigOk = await oldCert.verify(
+    { publicKey: caPublicKey, signatureOnly: true },
+    getWebCrypto(),
+  );
+  if (!oldSigOk) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "Old certificate signature verification failed",
+    );
+  }
+  const oldNotBeforeMs = readFiniteDateMs(oldCert.notBefore);
+  const oldNotAfterMs = readFiniteDateMs(oldCert.notAfter);
+  if (
+    oldNotBeforeMs === null ||
+    oldNotAfterMs === null ||
+    oldNotAfterMs <= oldNotBeforeMs
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "Old certificate has an invalid validity window",
+    );
+  }
+  const bc = getRequiredSingleExtension(
+    oldCert,
+    BasicConstraintsExtension,
+    "2.5.29.19",
+    "BasicConstraints",
+  );
+  if (!bc.critical || bc.ca) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      "Old certificate must have critical BasicConstraints(cA=false)",
+    );
+  }
   const oldSubject = parseLeafSubject(oldCert);
-  const oldSpki = new Uint8Array(oldCert.publicKey.rawData);
-  const oldPub =
+  const ku = getRequiredSingleExtension(
+    oldCert,
+    KeyUsagesExtension,
+    "2.5.29.15",
+    "KeyUsage",
+  );
+  const expectedKu =
     oldSubject.purpose === "sign"
-      ? await importSigningPublicKeySpki(oldSpki)
-      : await importAgreementPublicKeySpki(oldSpki);
+      ? KeyUsageFlags.digitalSignature
+      : KeyUsageFlags.keyAgreement;
+  if (!ku.critical || ku.usages !== expectedKu) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ROLE_PROFILE,
+      `Old certificate must have critical KeyUsage matching '${oldSubject.purpose}' only`,
+    );
+  }
+  const oldSpki = new Uint8Array(oldCert.publicKey.rawData);
+  let oldPub: CryptoKey;
+  try {
+    oldPub =
+      oldSubject.purpose === "sign"
+        ? await importSigningPublicKeySpki(oldSpki)
+        : await importAgreementPublicKeySpki(oldSpki);
+  } catch (cause) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CERT,
+      `Old certificate public key does not match purpose '${oldSubject.purpose}'`,
+      { cause },
+    );
+  }
+
+  const expectedNewAlg = oldSubject.purpose === "sign" ? "ECDSA" : "ECDH";
+  assertEcP256Key(newPublicKey, expectedNewAlg, "public");
   const [oldKid, newKid] = await Promise.all([
     computeJwkThumbprint(oldPub),
-    computeJwkThumbprint(params.newPublicKey),
+    computeJwkThumbprint(newPublicKey),
   ]);
   if (constantTimeEqualString(oldKid, newKid)) {
     throw new DeputyError(
@@ -1578,33 +1907,56 @@ export async function rotateIdentityKey(
     );
   }
 
-  const now = resolveNow(params.now);
+  // P6: verify previousCrl and reject already-revoked oldCert BEFORE minting newCert
   const revokedSerialNumber = normalizeSerialHex(oldCert.serialNumber);
+  if (crlNumber > 1 && previousCrlInput === undefined) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CRL,
+      "previousCrl is required when issuing CA CRL with crlNumber > 1",
+    );
+  }
+  const entryMap =
+    previousCrlInput !== undefined
+      ? await verifyPreviousCaCrl(
+          previousCrlInput,
+          caCert,
+          caPublicKey,
+          crlNumber,
+        )
+      : new Map<string, X509CrlEntryParams>();
+  if (entryMap.has(revokedSerialNumber)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.CERT_REVOKED,
+      `Cannot rotate revoked certificate serial ${revokedSerialNumber}`,
+    );
+  }
+
   const cert = await issueIdentityCert({
-    caCert: params.caCert,
-    caPrivateKey: params.caPrivateKey,
-    subjectPublicKey: params.newPublicKey,
+    caCert,
+    caPrivateKey,
+    subjectPublicKey: newPublicKey,
     commonName: params.commonName ?? oldSubject.commonName,
     role: oldSubject.role,
     purpose: oldSubject.purpose,
     validDays: params.validDays,
     now,
   });
-  const crl = await issueCaCrl({
-    caCert: params.caCert,
-    caPrivateKey: params.caPrivateKey,
-    crlNumber: params.crlNumber,
-    previousCrl: params.previousCrl,
-    entries: [
+  const crl = await issueCaCrlWithEntries(
+    caCert,
+    caPrivateKey,
+    caSki.keyId,
+    crlNumber,
+    now,
+    params.crlValidDays,
+    entryMap,
+    [
       {
-        serialNumber: oldCert.serialNumber,
+        serialNumber: revokedSerialNumber,
         revocationDate: now,
         reason: X509CrlReason.superseded,
       },
     ],
-    validDays: params.crlValidDays,
-    now,
-  });
+  );
 
   return { cert, revokedSerialNumber, crl };
 }

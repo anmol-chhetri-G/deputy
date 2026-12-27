@@ -54,6 +54,7 @@ import {
   peekJwsHeader,
   randomBytes,
   randomNonce,
+  rotateIdentityKey,
   sealData,
   sha256Base64Url,
   signDocument,
@@ -317,6 +318,16 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
       minCrlNumber: 1,
       now: new Date(BASE_NOW.getTime() + (CLOCK_SKEW_SECONDS + 10) * 1000),
     });
+    const evilCrl1 = await issueCaCrl({
+      caCert: f.evilCa.cert,
+      caPrivateKey: f.evilCaKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now: BASE_NOW,
+    });
+    const tamperedCrlDer = new Uint8Array(f.cleanCrl.crl.rawData);
+    const lastCrlIdx = tamperedCrlDer.byteLength - 1;
+    tamperedCrlDer[lastCrlIdx] = (tamperedCrlDer[lastCrlIdx] ?? 0) ^ 0x01;
     // Boundary & minCrlNumber: 0 positive controls across verifyCaCrl and both verifyCertificate branches
     await verifyCertificate({
       cert: f.sheriff.pem,
@@ -461,6 +472,158 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
             now: BASE_NOW,
           } as unknown as Parameters<typeof verifyCertificate>[0]),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "issueCaCrl crlNumber=2 without previousCrl rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "issueCaCrl previousCrl=null rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 2,
+            previousCrl: null,
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof issueCaCrl>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "issueCaCrl wrong-CA previousCrl rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 2,
+            previousCrl: evilCrl1.crl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "issueCaCrl tampered-signature previousCrl rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 2,
+            previousCrl: tamperedCrlDer,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "issueCaCrl non-array entries rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 1,
+            entries: "bad",
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof issueCaCrl>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "issueCaCrl null entry rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 1,
+            entries: [null],
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof issueCaCrl>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "issueCaCrl invalid revocationDate rejected (P4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 1,
+            entries: [{ serialNumber: "0a", revocationDate: "2026-01-01" }],
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof issueCaCrl>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "rotateIdentityKey oldCert=null rejected (P5)",
+        run: () =>
+          rotateIdentityKey({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            oldCert: null,
+            newPublicKey: f.attackerKeys.publicKey,
+            crlNumber: 2,
+            previousCrl: f.cleanCrl.crl,
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof rotateIdentityKey>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      {
+        name: "rotateIdentityKey wrong-CA oldCert rejected (P5)",
+        run: () =>
+          rotateIdentityKey({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            oldCert: f.rogueSheriff.cert,
+            newPublicKey: f.attackerKeys.publicKey,
+            crlNumber: 2,
+            previousCrl: f.cleanCrl.crl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      {
+        name: "rotateIdentityKey CA cert (cA=true) as oldCert rejected (P5)",
+        run: () =>
+          rotateIdentityKey({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            oldCert: f.ca.cert,
+            newPublicKey: f.attackerKeys.publicKey,
+            crlNumber: 2,
+            previousCrl: f.cleanCrl.crl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      {
+        name: "rotateIdentityKey crlNumber=2 without previousCrl rejected (P6)",
+        run: () =>
+          rotateIdentityKey({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            oldCert: f.sheriff.cert,
+            newPublicKey: f.attackerKeys.publicKey,
+            crlNumber: 2,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "rotateIdentityKey revoked oldCert in previousCrl rejected (P6)",
+        run: () =>
+          rotateIdentityKey({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            oldCert: f.sheriff.cert,
+            newPublicKey: f.attackerKeys.publicKey,
+            crlNumber: 3,
+            previousCrl: f.revokedSheriffCrl.crl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CERT_REVOKED },
       },
       {
         name: "Revoked Sheriff cert (leading-zero padded serial) rejected via CRL",
