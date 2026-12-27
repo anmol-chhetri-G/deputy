@@ -20,6 +20,7 @@ import {
   aesGcmEncrypt,
   deriveSealKey,
   deriveSessionKeys,
+  issueChallenge,
   issueIdentityCert,
   issueUseReceipt,
   sealData,
@@ -29,12 +30,14 @@ import {
   verifyBadgeCrl,
   verifyCaCrl,
   verifyCertificate,
+  verifyChallenge,
   verifyDocument,
   verifyJws,
 } from "../../packages/core/src/index.ts";
 import type {
   BadgeClaims,
   Bytes,
+  ChallengeClaims,
   EcPublicJwk,
   EncryptedPayload,
   JwsProtectedHeader,
@@ -345,9 +348,37 @@ export function _verifyNegativeTypeContracts(
     minVersion: "1",
   });
 
-  // PoP transcript verification requires explicit request & badge bindings
-  // @ts-expect-error verifyAndDecryptPopRequest requires nonce, station, badge, method, path, and ephemeral keys
+  // Challenge and PoP verification contracts (N6)
+  // @ts-expect-error ChallengeClaims requires aud (N6)
+  const _badChallenge: ChallengeClaims = {
+    v: 1,
+    iss: "st",
+    nonce: "n",
+    epk: _jwk,
+    iat: 1,
+    exp: 61,
+  };
+  void _badChallenge;
+  // @ts-expect-error issueChallenge requires aud (N6)
+  void issueChallenge({ stationPrivateKey: key, stationKid: "st" });
+  // @ts-expect-error verifyChallenge requires expectedAud (N6)
+  void verifyChallenge({ challengeJws: jws, stationPublicKey: key });
+  // PoP transcript verification requires explicit request, badge, and challenge expiry bindings
+  // @ts-expect-error verifyAndDecryptPopRequest requires nonce, station, badge, method, path, challengeExpiresAtMs, and ephemeral keys
   void verifyAndDecryptPopRequest({ transcriptJws: jws, deputySignPublicKey: key });
+  // @ts-expect-error verifyAndDecryptPopRequest requires challengeExpiresAtMs (N6)
+  void verifyAndDecryptPopRequest({
+    transcriptJws: jws,
+    encryptedBody: { iv: bytes, ciphertext: bytes },
+    deputySignPublicKey: key,
+    expectedNonce: "n",
+    expectedStationKid: "st",
+    expectedBadgeJti: "b",
+    expectedMethod: "POST",
+    expectedPath: "/pay",
+    stationEphemeralPrivateKey: key,
+    stationEphemeralPublicKey: key,
+  });
 
   // Genesis receipt prev_hash must be string | null (never undefined)
   void issueUseReceipt({

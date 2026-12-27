@@ -36,8 +36,12 @@ export class ChallengeCache {
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
       throw new StationError("INVALID_ARGUMENT", 400, "maxEntries must be >= 1");
     }
-    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) {
-      throw new StationError("INVALID_ARGUMENT", 400, "ttlMs must be >= 1000");
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > CHALLENGE_TTL_MS) {
+      throw new StationError(
+        "INVALID_ARGUMENT",
+        400,
+        `ttlMs must be between 1000 and ${CHALLENGE_TTL_MS}`,
+      );
     }
     this.maxEntries = maxEntries;
     this.ttlMs = ttlMs;
@@ -59,6 +63,24 @@ export class ChallengeCache {
   }
 
   put(nonce: string, entry: ChallengeEntry, nowMs: number = Date.now()): void {
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
+      throw new StationError(
+        "INVALID_ARGUMENT",
+        400,
+        "nowMs must be a non-negative safe integer",
+      );
+    }
+    if (
+      !Number.isSafeInteger(entry.expiresAtMs) ||
+      entry.expiresAtMs <= 0 ||
+      entry.expiresAtMs - nowMs > this.ttlMs
+    ) {
+      throw new StationError(
+        "INVALID_ARGUMENT",
+        400,
+        `Challenge expiresAtMs must be a positive safe integer within ttlMs (${this.ttlMs}ms)`,
+      );
+    }
     this.pruneExpired(nowMs);
     if (this.#entries.has(nonce)) {
       throw new StationError("CHALLENGE_EXISTS", 409, "Challenge nonce collision");

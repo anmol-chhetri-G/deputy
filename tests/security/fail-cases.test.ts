@@ -1677,6 +1677,7 @@ describe("security fail-cases: 2-round PoP sessions & audit challenges", () => {
       expectedPath: "/payroll/submit",
       stationEphemeralPrivateKey: ch.ephemeralPrivateKey,
       stationEphemeralPublicKey: ch.ephemeralPublicKey,
+      challengeExpiresAtMs: ch.expiresAtMs,
       now: BASE_NOW,
     });
     assert.equal(req.bodySha256, pop.bodySha256);
@@ -1736,8 +1737,36 @@ describe("security fail-cases: 2-round PoP sessions & audit challenges", () => {
       expectedPath: "/payroll/submit",
       stationEphemeralPrivateKey: ch.ephemeralPrivateKey,
       stationEphemeralPublicKey: ch.ephemeralPublicKey,
+      challengeExpiresAtMs: ch.expiresAtMs,
       now: BASE_NOW,
     };
+
+    const baseNowSec = Math.floor(BASE_NOW.getTime() / 1000);
+    const chEpk = await exportPublicKeyJwk(ch.ephemeralPublicKey);
+    const overTtlChJws = await signJws(
+      {
+        v: DEPUTY_PROTOCOL_VERSION,
+        iss: f.station.kid,
+        aud: "station-1",
+        nonce: "nonce-overttl-sec-123456",
+        epk: chEpk,
+        iat: baseNowSec,
+        exp: baseNowSec + 61,
+      },
+      f.stationKeys.privateKey,
+      { typ: JWS_TYPES.CHALLENGE, kid: f.station.kid },
+    );
+    const overTtlAuditJws = await signJws(
+      {
+        v: DEPUTY_PROTOCOL_VERSION,
+        iss: f.station.kid,
+        nonce: "nonce-overttl-aud-123456",
+        iat: baseNowSec,
+        exp: baseNowSec + 61,
+      },
+      f.stationKeys.privateKey,
+      { typ: JWS_TYPES.AUDIT_CHALLENGE, kid: f.station.kid },
+    );
 
     const cases: readonly { name: string; run: () => unknown; expect: FailureExpectation }[] = [
       {
@@ -1746,9 +1775,110 @@ describe("security fail-cases: 2-round PoP sessions & audit challenges", () => {
           verifyChallenge({
             challengeJws: auditCh.jws,
             stationPublicKey: f.stationKeys.publicKey,
+            expectedAud: "station-1",
             now: BASE_NOW,
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_JWS_TYP },
+      },
+      {
+        name: "issueChallenge ttlSeconds=61 rejected (N6)",
+        run: () =>
+          issueChallenge({
+            stationPrivateKey: f.stationKeys.privateKey,
+            stationKid: f.station.kid,
+            aud: "station-1",
+            ttlSeconds: 61,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "issueAuditChallenge ttlSeconds=61 rejected (N6)",
+        run: () =>
+          issueAuditChallenge({
+            stationPrivateKey: f.stationKeys.privateKey,
+            stationKid: f.station.kid,
+            ttlSeconds: 61,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "issueChallenge missing aud rejected (N6)",
+        run: () =>
+          issueChallenge({
+            stationPrivateKey: f.stationKeys.privateKey,
+            stationKid: f.station.kid,
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof issueChallenge>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "verifyChallenge missing expectedAud rejected (N6)",
+        run: () =>
+          verifyChallenge({
+            challengeJws: ch.jws,
+            stationPublicKey: f.stationKeys.publicKey,
+            now: BASE_NOW,
+          } as unknown as Parameters<typeof verifyChallenge>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "verifyChallenge forged exp-iat=61 rejected (N6)",
+        run: () =>
+          verifyChallenge({
+            challengeJws: overTtlChJws,
+            stationPublicKey: f.stationKeys.publicKey,
+            expectedAud: "station-1",
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CHALLENGE },
+      },
+      {
+        name: "verifyAuditChallenge forged exp-iat=61 rejected (N6)",
+        run: () =>
+          verifyAuditChallenge({
+            challengeJws: overTtlAuditJws,
+            stationPublicKey: f.stationKeys.publicKey,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CHALLENGE },
+      },
+      {
+        name: "verifyAndDecryptPopRequest missing challengeExpiresAtMs rejected (N6)",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            challengeExpiresAtMs: undefined,
+          } as unknown as Parameters<typeof verifyAndDecryptPopRequest>[0]),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
+      },
+      {
+        name: "verifyAndDecryptPopRequest sub-second expiry (+500ms) rejected (N6)",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            now: new Date(ch.expiresAtMs + 500),
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED },
+      },
+      {
+        name: "verifyAndDecryptPopRequest forged far-future challengeExpiresAtMs rejected (N6)",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            challengeExpiresAtMs: ch.expiresAtMs + 3_600_000,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_TRANSCRIPT },
+      },
+      {
+        name: "verifyAndDecryptPopRequest challengeTtlSeconds=61 rejected (N6)",
+        run: () =>
+          verifyAndDecryptPopRequest({
+            ...baseVerify,
+            challengeTtlSeconds: 61,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
       },
       {
         name: "PoP challenge replayed as audit challenge rejected",

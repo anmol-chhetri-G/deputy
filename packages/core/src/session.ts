@@ -41,8 +41,7 @@ import type {
 } from "./types.ts";
 
 const DEFAULT_CHALLENGE_TTL_SECONDS = Math.floor(CHALLENGE_TTL_MS / 1000);
-const CHALLENGE_REQUIRED_KEYS = new Set(["v", "iss", "nonce", "epk", "iat", "exp"]);
-const CHALLENGE_ALLOWED_KEYS = new Set([...CHALLENGE_REQUIRED_KEYS, "aud"]);
+const CHALLENGE_KEYS = new Set(["v", "iss", "aud", "nonce", "epk", "iat", "exp"]);
 const AUDIT_CHALLENGE_KEYS = new Set(["v", "iss", "nonce", "iat", "exp"]);
 const TRANSCRIPT_KEYS = new Set([
   "v",
@@ -66,7 +65,7 @@ const SHA256_B64URL_RE = /^[A-Za-z0-9_-]{43}$/;
 export interface IssueChallengeParams {
   readonly stationPrivateKey: CryptoKey;
   readonly stationKid: string;
-  readonly aud?: string;
+  readonly aud: string;
   readonly ttlSeconds?: number;
   readonly now?: Date;
   readonly x5c?: readonly string[];
@@ -85,7 +84,7 @@ export interface VerifyChallengeParams {
   readonly challengeJws: string;
   readonly stationPublicKey: CryptoKey;
   readonly expectedStationKid?: string;
-  readonly expectedAud?: string;
+  readonly expectedAud: string;
   readonly now?: Date;
   readonly clockSkewSeconds?: number;
 }
@@ -160,6 +159,7 @@ export interface VerifyPopRequestParams {
   readonly expectedPath: string;
   readonly stationEphemeralPrivateKey: CryptoKey;
   readonly stationEphemeralPublicKey: CryptoKey;
+  readonly challengeExpiresAtMs: number;
   readonly challengeTtlSeconds?: number;
   readonly now?: Date;
   readonly clockSkewSeconds?: number;
@@ -177,15 +177,26 @@ export interface VerifiedPopRequest {
 // Internal validation helpers
 // ---------------------------------------------------------------------------
 
-function nowEpochSeconds(now?: Date): number {
+function nowEpochMs(now?: Date): number {
   const date = now ?? new Date();
-  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) {
+  if (!(date instanceof Date)) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
       "Invalid 'now' date",
     );
   }
-  return Math.floor(date.getTime() / 1000);
+  const ms = date.getTime();
+  if (!Number.isFinite(ms)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "Invalid 'now' date",
+    );
+  }
+  return ms;
+}
+
+function nowEpochSeconds(now?: Date): number {
+  return Math.floor(nowEpochMs(now) / 1000);
 }
 
 function resolveSkew(skew?: number): number {
@@ -201,10 +212,15 @@ function resolveSkew(skew?: number): number {
 
 function resolveTtlSeconds(ttl?: number): number {
   const val = ttl ?? DEFAULT_CHALLENGE_TTL_SECONDS;
-  if (!Number.isSafeInteger(val) || val <= 0) {
+  if (
+    typeof val !== "number" ||
+    !Number.isSafeInteger(val) ||
+    val <= 0 ||
+    val > DEFAULT_CHALLENGE_TTL_SECONDS
+  ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-      "ttlSeconds must be a positive safe integer",
+      `ttlSeconds must be an integer between 1 and ${DEFAULT_CHALLENGE_TTL_SECONDS}`,
     );
   }
   return val;
@@ -256,21 +272,15 @@ function validateRequestTarget(method: string, path: string): void {
 }
 
 function validateChallengeClaims(raw: Record<string, unknown>): ChallengeClaims {
-  for (const key of Object.keys(raw)) {
-    if (!CHALLENGE_ALLOWED_KEYS.has(key)) {
-      throw new DeputyError(
-        DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
-        `Unexpected challenge claim: ${key}`,
-      );
-    }
-  }
-  for (const key of CHALLENGE_REQUIRED_KEYS) {
-    if (!Object.hasOwn(raw, key)) {
-      throw new DeputyError(
-        DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
-        `Missing challenge claim: ${key}`,
-      );
-    }
+  const keys = Object.keys(raw);
+  if (
+    keys.length !== CHALLENGE_KEYS.size ||
+    keys.some((k) => !CHALLENGE_KEYS.has(k))
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
+      "Challenge claims have missing or unexpected fields",
+    );
   }
   if (raw.v !== DEPUTY_PROTOCOL_VERSION) {
     throw new DeputyError(
@@ -280,6 +290,9 @@ function validateChallengeClaims(raw: Record<string, unknown>): ChallengeClaims 
   }
   if (typeof raw.iss !== "string" || !ID_RE.test(raw.iss)) {
     throw new DeputyError(DEPUTY_ERROR_CODES.INVALID_CHALLENGE, "Invalid challenge 'iss'");
+  }
+  if (typeof raw.aud !== "string" || !ID_RE.test(raw.aud)) {
+    throw new DeputyError(DEPUTY_ERROR_CODES.INVALID_CHALLENGE, "Invalid challenge 'aud'");
   }
   if (typeof raw.nonce !== "string" || !ID_RE.test(raw.nonce)) {
     throw new DeputyError(DEPUTY_ERROR_CODES.INVALID_CHALLENGE, "Invalid challenge 'nonce'");
@@ -297,24 +310,17 @@ function validateChallengeClaims(raw: Record<string, unknown>): ChallengeClaims 
       "Invalid challenge iat/exp window",
     );
   }
-  const epk = validateEpkObject(raw.epk, DEPUTY_ERROR_CODES.INVALID_CHALLENGE, "Challenge 'epk'");
-  if (Object.hasOwn(raw, "aud")) {
-    if (typeof raw.aud !== "string" || !ID_RE.test(raw.aud)) {
-      throw new DeputyError(DEPUTY_ERROR_CODES.INVALID_CHALLENGE, "Invalid challenge 'aud'");
-    }
-    return {
-      v: DEPUTY_PROTOCOL_VERSION,
-      iss: raw.iss,
-      aud: raw.aud,
-      nonce: raw.nonce,
-      epk,
-      iat: raw.iat,
-      exp: raw.exp,
-    };
+  if (raw.exp - raw.iat > DEFAULT_CHALLENGE_TTL_SECONDS) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
+      `Challenge lifetime must not exceed ${DEFAULT_CHALLENGE_TTL_SECONDS} seconds`,
+    );
   }
+  const epk = validateEpkObject(raw.epk, DEPUTY_ERROR_CODES.INVALID_CHALLENGE, "Challenge 'epk'");
   return {
     v: DEPUTY_PROTOCOL_VERSION,
     iss: raw.iss,
+    aud: raw.aud,
     nonce: raw.nonce,
     epk,
     iat: raw.iat,
@@ -358,6 +364,12 @@ function validateAuditChallengeClaims(
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
       "Invalid audit challenge iat/exp window",
+    );
+  }
+  if (raw.exp - raw.iat > DEFAULT_CHALLENGE_TTL_SECONDS) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
+      `Audit challenge lifetime must not exceed ${DEFAULT_CHALLENGE_TTL_SECONDS} seconds`,
     );
   }
   return {
@@ -459,6 +471,13 @@ export async function issueChallenge(
 ): Promise<IssuedChallenge> {
   const iat = nowEpochSeconds(params.now);
   const ttlSeconds = resolveTtlSeconds(params.ttlSeconds);
+  const aud = params.aud;
+  if (typeof aud !== "string" || !ID_RE.test(aud)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "aud must be 1-128 printable ASCII characters",
+    );
+  }
   const exp = iat + ttlSeconds;
   const nonce = randomNonce();
   const ephemeral = await generateAgreementKeyPair(); // non-extractable by default
@@ -467,7 +486,7 @@ export async function issueChallenge(
   const claims = validateChallengeClaims({
     v: DEPUTY_PROTOCOL_VERSION,
     iss: params.stationKid,
-    ...(params.aud !== undefined ? { aud: params.aud } : {}),
+    aud,
     nonce,
     epk,
     iat,
@@ -497,6 +516,13 @@ export async function verifyChallenge(
 ): Promise<VerifiedChallenge> {
   const nowSec = nowEpochSeconds(params.now);
   const skew = resolveSkew(params.clockSkewSeconds);
+  const expectedAud = params.expectedAud;
+  if (typeof expectedAud !== "string" || !ID_RE.test(expectedAud)) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "expectedAud must be 1-128 printable ASCII characters",
+    );
+  }
 
   const { header, payload } = await verifyJws(
     params.challengeJws,
@@ -513,14 +539,16 @@ export async function verifyChallenge(
       "Challenge 'iss' claim does not match JWS header 'kid'",
     );
   }
-  if (
-    params.expectedAud !== undefined &&
-    (payload.aud === undefined ||
-      !constantTimeEqualString(payload.aud, params.expectedAud))
-  ) {
+  if (!constantTimeEqualString(payload.aud, expectedAud)) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
       "Challenge 'aud' does not match expected Station audience",
+    );
+  }
+  if (payload.exp - payload.iat > DEFAULT_CHALLENGE_TTL_SECONDS) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
+      `Challenge lifetime must not exceed ${DEFAULT_CHALLENGE_TTL_SECONDS} seconds`,
     );
   }
   if (nowSec < payload.iat - skew) {
@@ -529,7 +557,10 @@ export async function verifyChallenge(
       "Challenge is not yet valid",
     );
   }
-  if (nowSec > payload.exp + skew) {
+  if (
+    nowSec > payload.exp + skew ||
+    nowSec - payload.iat > DEFAULT_CHALLENGE_TTL_SECONDS + skew
+  ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED,
       "Challenge has expired",
@@ -597,13 +628,22 @@ export async function verifyAuditChallenge(
       "Audit challenge 'iss' claim does not match JWS header 'kid'",
     );
   }
+  if (payload.exp - payload.iat > DEFAULT_CHALLENGE_TTL_SECONDS) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
+      `Audit challenge lifetime must not exceed ${DEFAULT_CHALLENGE_TTL_SECONDS} seconds`,
+    );
+  }
   if (nowSec < payload.iat - skew) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_CHALLENGE,
       "Audit challenge is not yet valid",
     );
   }
-  if (nowSec > payload.exp + skew) {
+  if (
+    nowSec > payload.exp + skew ||
+    nowSec - payload.iat > DEFAULT_CHALLENGE_TTL_SECONDS + skew
+  ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED,
       "Audit challenge has expired",
@@ -677,8 +717,27 @@ export async function createPopRequest(
 export async function verifyAndDecryptPopRequest(
   params: VerifyPopRequestParams,
 ): Promise<VerifiedPopRequest> {
-  const nowSec = nowEpochSeconds(params.now);
+  const nowMs = nowEpochMs(params.now);
+  const nowSec = Math.floor(nowMs / 1000);
   const skew = resolveSkew(params.clockSkewSeconds);
+  const challengeExpiresAtMs = params.challengeExpiresAtMs;
+  if (
+    typeof challengeExpiresAtMs !== "number" ||
+    !Number.isSafeInteger(challengeExpiresAtMs) ||
+    challengeExpiresAtMs <= 0
+  ) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
+      "challengeExpiresAtMs must be a positive safe integer",
+    );
+  }
+  const challengeTtlSeconds = resolveTtlSeconds(params.challengeTtlSeconds);
+  if (nowMs > challengeExpiresAtMs) {
+    throw new DeputyError(
+      DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED,
+      "Challenge has expired",
+    );
+  }
 
   const { header, payload } = await verifyJws(
     params.transcriptJws,
@@ -716,10 +775,12 @@ export async function verifyAndDecryptPopRequest(
       "Transcript method/path does not match HTTP request",
     );
   }
-  const challengeTtlSeconds = resolveTtlSeconds(params.challengeTtlSeconds);
+  const payloadIatMs = payload.iat * 1000;
   if (
     payload.iat > nowSec + skew ||
-    payload.iat < nowSec - (challengeTtlSeconds + skew)
+    payload.iat < nowSec - (challengeTtlSeconds + skew) ||
+    payloadIatMs > challengeExpiresAtMs + skew * 1000 ||
+    payloadIatMs < challengeExpiresAtMs - (challengeTtlSeconds + skew) * 1000
   ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_TRANSCRIPT,

@@ -253,6 +253,7 @@ describe("Tier 1 end-to-end core protocol flow", () => {
       expectedPath: "/payroll/submit",
       stationEphemeralPrivateKey: challenge.ephemeralPrivateKey,
       stationEphemeralPublicKey: challenge.ephemeralPublicKey,
+      challengeExpiresAtMs: challenge.expiresAtMs,
       now: NOW,
     });
     assert.deepEqual(verifiedReq.plaintext, reqBody);

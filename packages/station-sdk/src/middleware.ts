@@ -186,7 +186,7 @@ export function createStation(config: StationConfig): StationInstance {
   const challengeCache = new ChallengeCache(config.challengeCacheOptions);
   const stationCertDerB64 = bytesToBase64(config.stationCertRawDer);
   const getNow = config.now ?? (() => new Date());
-  const challengeTtlSeconds = Math.ceil(challengeCache.ttlMs / 1000);
+  const challengeTtlSeconds = Math.floor(challengeCache.ttlMs / 1000);
 
   const loadVerifiedCaCrl = async (
     now: Date,
@@ -468,6 +468,7 @@ export function createStation(config: StationConfig): StationInstance {
           expectedPath: requestPath,
           stationEphemeralPrivateKey: cached.ephemeralPrivateKey,
           stationEphemeralPublicKey: cached.ephemeralPublicKey,
+          challengeExpiresAtMs: cached.expiresAtMs,
           challengeTtlSeconds,
           now,
         });

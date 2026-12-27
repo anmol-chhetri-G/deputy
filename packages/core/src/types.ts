@@ -306,7 +306,7 @@ export interface SealedEnvelope {
 export interface ChallengeClaims {
   readonly v: typeof DEPUTY_PROTOCOL_VERSION;
   readonly iss: string;
-  readonly aud?: string;
+  readonly aud: string;
   readonly nonce: string;
   readonly epk: EcPublicJwk;
   readonly iat: number;

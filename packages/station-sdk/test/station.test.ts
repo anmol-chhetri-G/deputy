@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import express from "express";
 import type { AddressInfo } from "node:net";
 import {
+  CHALLENGE_TTL_MS,
   DEPUTY_ERROR_CODES,
   DEPUTY_PROTOCOL_VERSION,
+  DeputyError,
   JWS_TYPES,
   base64ToBytes,
+  base64UrlToBytes,
   bytesToBase64,
   bytesToBase64Url,
   createPopRequest,
@@ -22,11 +25,12 @@ import {
   signJws,
   utf8Decode,
   utf8Encode,
+  verifyAndDecryptPopRequest,
   verifyCertificate,
   verifyChallenge,
   verifyReceiptChain,
 } from "@deputy/core";
-import { StationStore, createStation } from "../src/index.ts";
+import { ChallengeCache, StationError, StationStore, createStation } from "../src/index.ts";
 
 async function setupStationHarness(options?: {
   readonly maxChallenges?: number;
@@ -859,6 +863,124 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       // Enrolled Sheriff with zero uses receives an empty head
       const carolFull = await pullAudit(carol, carolKeys.privateKey, 0);
       assert.deepEqual(carolFull, { receipts: [], headSeq: 0, headHash: null });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("enforces <= 60s challenge TTL cap and sub-second challengeExpiresAtMs expiry", async () => {
+    assert.throws(
+      () => new ChallengeCache({ ttlMs: CHALLENGE_TTL_MS + 1 }),
+      (err: unknown) => err instanceof StationError && err.code === "INVALID_ARGUMENT",
+    );
+    const cache = new ChallengeCache({ ttlMs: CHALLENGE_TTL_MS });
+    assert.equal(cache.ttlMs, CHALLENGE_TTL_MS);
+
+    const nowMs = Date.parse("2026-12-23T05:00:00Z");
+    for (const badNowMs of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -1,
+      1.5,
+    ]) {
+      assert.throws(
+        () => cache.put("bad-now", { kind: "audit", expiresAtMs: nowMs + 1000 }, badNowMs),
+        (err: unknown) => err instanceof StationError && err.code === "INVALID_ARGUMENT",
+      );
+    }
+    for (const badExpiresAtMs of [
+      nowMs + CHALLENGE_TTL_MS + 1,
+      0,
+      Number.NaN,
+      nowMs + 1.5,
+    ]) {
+      assert.throws(
+        () => cache.put("bad-nonce", { kind: "audit", expiresAtMs: badExpiresAtMs }, nowMs),
+        (err: unknown) => err instanceof StationError && err.code === "INVALID_ARGUMENT",
+      );
+    }
+    assert.equal(cache.size, 0);
+
+    const shortCache = new ChallengeCache({ ttlMs: 10_000 });
+    assert.throws(
+      () =>
+        shortCache.put(
+          "too-long",
+          { kind: "audit", expiresAtMs: nowMs + 10_001 },
+          nowMs,
+        ),
+      (err: unknown) => err instanceof StationError && err.code === "INVALID_ARGUMENT",
+    );
+    assert.equal(shortCache.size, 0);
+
+    // Non-multiple ttlMs=59_500 floors to 59s so exp - iat never exceeds ttlMs
+    const h = await setupStationHarness({ ttlMs: 59_500 });
+    try {
+      const ch = await h.fetchChallenge();
+      assert.equal(ch.status, 200);
+      const chPayload = JSON.parse(
+        utf8Decode(base64UrlToBytes(ch.data.challengeJws.split(".")[1]!)),
+      ) as { iat: number; exp: number };
+      assert.equal(chPayload.exp - chPayload.iat, 59);
+
+      const nowSec = Math.floor(h.getNow().getTime() / 1000);
+      const badge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+      const req = await h.buildRequest({
+        badgeJws: badge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+      const cached = h.station.challengeCache.peek(ch.data.nonce, "pop", h.getNow().getTime());
+      if (!cached?.ephemeralPrivateKey || !cached.ephemeralPublicKey) {
+        assert.fail("Expected cached PoP challenge entry");
+      }
+      const sEphPriv = cached.ephemeralPrivateKey;
+      const sEphPub = cached.ephemeralPublicKey;
+      const expiresAtMs = cached.expiresAtMs;
+      const deputyPubKey = (
+        await verifyCertificate({
+          cert: h.deputy.pem,
+          rootCert: h.ca.pem,
+          expectedRootFingerprint: h.ca.fingerprint,
+          crl: h.caCrl2.pem,
+          minCrlNumber: 2,
+          expectedRole: "deputy",
+          expectedPurpose: "sign",
+          now: h.getNow(),
+        })
+      ).publicKey;
+
+      await assert.rejects(
+        () =>
+          verifyAndDecryptPopRequest({
+            transcriptJws: req.pop.transcriptJws,
+            encryptedBody: req.pop.encryptedBody,
+            deputySignPublicKey: deputyPubKey,
+            expectedDeputyKid: h.deputy.kid,
+            expectedNonce: ch.data.nonce,
+            expectedStationKid: h.stationCert.kid,
+            expectedBadgeJti: badge.claims.jti,
+            expectedMethod: "POST",
+            expectedPath: "/payroll/submit",
+            stationEphemeralPrivateKey: sEphPriv,
+            stationEphemeralPublicKey: sEphPub,
+            challengeExpiresAtMs: expiresAtMs,
+            challengeTtlSeconds: 59,
+            now: new Date(expiresAtMs + 500),
+          }),
+        (err: unknown) =>
+          err instanceof DeputyError && err.code === DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED,
+      );
     } finally {
       await h.close();
     }
