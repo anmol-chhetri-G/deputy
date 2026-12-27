@@ -12,7 +12,6 @@ import type { Express } from "express";
 import {
   base64ToBytes,
   utf8Decode,
-  verifyCaCrl,
   verifyCertificate,
   verifyDocument,
 } from "@deputy/core";
@@ -27,6 +26,14 @@ export interface DemoStationConfig extends StationConfig {
 export interface DemoStation {
   readonly app: Express;
   readonly station: StationInstance;
+}
+
+interface LegalVerifiedPayload {
+  readonly signerKid: string;
+  readonly docSha256: string;
+  readonly action: string;
+  readonly filename?: string;
+  readonly mimeType?: string;
 }
 
 const DEFAULT_LAB_RECORDS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
@@ -51,7 +58,6 @@ function parseJsonBodyObject(bytes: Uint8Array): Record<string, unknown> {
 export function createDemoStationApp(config: DemoStationConfig): DemoStation {
   const station = createStation(config);
   const labRecords = config.labRecords ?? DEFAULT_LAB_RECORDS;
-  const getNow = config.now ?? (() => new Date());
 
   const app = express();
   app.disable("x-powered-by");
@@ -125,75 +131,80 @@ export function createDemoStationApp(config: DemoStationConfig): DemoStation {
     }),
   );
 
-  // 3. Legal detached document verification (bound to authorizing Badge & CA)
+  // 3. Legal detached document verification (all crypto checks run pre-commit)
   app.post(
     "/legal/verify",
-    station.protect("doc:verify", async (ctx) => {
-      const body = parseJsonBodyObject(ctx.plaintext);
-      const { docJws, documentBase64, deputyCertPem } = body;
-      if (
-        typeof docJws !== "string" ||
-        docJws.length === 0 ||
-        typeof documentBase64 !== "string" ||
-        typeof deputyCertPem !== "string" ||
-        deputyCertPem.length === 0
-      ) {
-        throw new StationError(
-          "INVALID_PAYLOAD",
-          400,
-          "Legal verify body requires docJws, documentBase64, and deputyCertPem",
-        );
-      }
-
-      const now = getNow();
-      const caCrlPem = await config.getCaCrlPem();
-      if (!caCrlPem) {
-        throw new StationError("INVALID_CRL", 403, "Station ca.crl is unavailable");
-      }
-      const minCrlNumber = config.store.getCrlWatermark("ca");
-      const verifiedCrl = await verifyCaCrl({
-        crl: caCrlPem,
-        rootCert: config.rootCertPem,
-        expectedRootFingerprint: config.pinnedRootFingerprint,
-        minCrlNumber,
-        now,
-      });
-      const signerCert = await verifyCertificate({
-        cert: deputyCertPem,
-        rootCert: config.rootCertPem,
-        expectedRootFingerprint: config.pinnedRootFingerprint,
-        verifiedCrl,
-        minCrlNumber,
-        expectedRole: "deputy",
-        expectedPurpose: "sign",
-        now,
-      });
-
-      const docBytes = base64ToBytes(documentBase64);
-      const verified = await verifyDocument({
-        docJws,
-        documentBytes: docBytes,
-        deputySignPublicKey: signerCert.publicKey,
-        expectedDeputyKid: signerCert.kid,
-        expectedSheriffKid: ctx.sheriffKid,
-        expectedBadgeJti: ctx.badge.claims.jti,
-        authorizingBadge: ctx.badge,
-      });
-      return {
+    station.protect<LegalVerifiedPayload>(
+      "doc:verify",
+      (ctx) => ({
         verified: true,
         ownerAccountId: ctx.ownerAccountId,
-        signerKid: signerCert.kid,
-        docSha256: verified.docSha256,
-        action: verified.claims.action,
-        ...(verified.claims.filename !== undefined
-          ? { filename: verified.claims.filename }
-          : {}),
-        ...(verified.claims.mime_type !== undefined
-          ? { mimeType: verified.claims.mime_type }
-          : {}),
+        ...ctx.verified,
         receiptSeq: ctx.receiptSeq,
-      };
-    }),
+      }),
+      {
+        preCommitVerify: async (ctx) => {
+          const body = parseJsonBodyObject(ctx.plaintext);
+          const { docJws, documentBase64, deputyCertPem } = body;
+          if (
+            typeof docJws !== "string" ||
+            docJws.length === 0 ||
+            typeof documentBase64 !== "string" ||
+            typeof deputyCertPem !== "string" ||
+            deputyCertPem.length === 0
+          ) {
+            throw new StationError(
+              "INVALID_PAYLOAD",
+              400,
+              "Legal verify body requires docJws, documentBase64, and deputyCertPem",
+            );
+          }
+
+          let docBytes: Uint8Array;
+          try {
+            docBytes = base64ToBytes(documentBase64);
+          } catch {
+            throw new StationError(
+              "INVALID_PAYLOAD",
+              400,
+              "documentBase64 must be valid base64",
+            );
+          }
+
+          const signerCert = await verifyCertificate({
+            cert: deputyCertPem,
+            rootCert: config.rootCertPem,
+            expectedRootFingerprint: config.pinnedRootFingerprint,
+            verifiedCrl: ctx.caCrl,
+            minCrlNumber: ctx.minCrlNumber,
+            expectedRole: "deputy",
+            expectedPurpose: "sign",
+            now: ctx.now,
+          });
+
+          const verified = await verifyDocument({
+            docJws,
+            documentBytes: docBytes,
+            deputySignPublicKey: signerCert.publicKey,
+            expectedDeputyKid: signerCert.kid,
+            expectedSheriffKid: ctx.sheriffKid,
+            expectedBadgeJti: ctx.badge.claims.jti,
+            authorizingBadge: ctx.badge,
+          });
+          return {
+            signerKid: signerCert.kid,
+            docSha256: verified.docSha256,
+            action: verified.claims.action,
+            ...(verified.claims.filename !== undefined
+              ? { filename: verified.claims.filename }
+              : {}),
+            ...(verified.claims.mime_type !== undefined
+              ? { mimeType: verified.claims.mime_type }
+              : {}),
+          };
+        },
+      },
+    ),
   );
 
   return { app, station };

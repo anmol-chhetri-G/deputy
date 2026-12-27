@@ -8,6 +8,7 @@
  * Phase 2 (RAM-only, 0 DB writes, 0 uses burned):
  *   Verify PoP transcript, derive directional `(K_req, K_res)`, decrypt `Enc(K_req)`
  *   with `transcriptJws` as AAD, assert `SHA-256(plaintext) === body_sha256`,
+ *   run optional `preCommitVerify` (reusing Phase 1 `caCrl`/`minCrlNumber`/`now`),
  *   and immediately consume the challenge nonce from RAM.
  * Phase 3 (serialized + SQLite WAL `BEGIN IMMEDIATE`):
  *   Assert `use_count < max_uses`, persist CRL watermarks, append hash-chained
@@ -78,7 +79,25 @@ export interface StationConfig {
   readonly now?: () => Date;
 }
 
-export interface AuthorizedRequestContext {
+export interface PreCommitContext {
+  readonly ownerAccountId: string;
+  readonly sheriffKid: string;
+  readonly deputyKid: string;
+  readonly badge: VerifiedBadge;
+  readonly action: string;
+  readonly plaintext: Bytes;
+  readonly caCrl: VerifiedCrl;
+  readonly minCrlNumber: number;
+  readonly now: Date;
+}
+
+export interface ProtectOptions<TVerified> {
+  readonly preCommitVerify: (
+    ctx: PreCommitContext,
+  ) => TVerified | Promise<TVerified>;
+}
+
+export interface AuthorizedRequestContext<TVerified = undefined> {
   readonly ownerAccountId: string;
   readonly sheriffKid: string;
   readonly deputyKid: string;
@@ -90,17 +109,25 @@ export interface AuthorizedRequestContext {
   readonly receiptJws: string;
   readonly receiptHash: string;
   readonly receiptSeq: number;
+  readonly verified: TVerified;
 }
 
-export type StationActionHandler = (
-  ctx: AuthorizedRequestContext,
+export type StationActionHandler<TVerified = undefined> = (
+  ctx: AuthorizedRequestContext<TVerified>,
 ) => unknown | Promise<unknown>;
 
 export interface StationInstance {
   readonly store: StationStore;
   readonly challengeCache: ChallengeCache;
   readonly router: Router;
-  protect: (action: string, handler: StationActionHandler) => RequestHandler;
+  protect: {
+    (action: string, handler: StationActionHandler<undefined>): RequestHandler;
+    <TVerified>(
+      action: string,
+      handler: StationActionHandler<TVerified>,
+      options: ProtectOptions<TVerified>,
+    ): RequestHandler;
+  };
 }
 
 function mapErrorToHttp(err: unknown): { status: number; code: string; message: string } {
@@ -367,7 +394,33 @@ export function createStation(config: StationConfig): StationInstance {
     }
   });
 
-  const protect = (action: string, handler: StationActionHandler): RequestHandler => {
+  function protect(
+    action: string,
+    handler: StationActionHandler<undefined>,
+  ): RequestHandler;
+  function protect<TVerified>(
+    action: string,
+    handler: StationActionHandler<TVerified>,
+    options: ProtectOptions<TVerified>,
+  ): RequestHandler;
+  function protect<TVerified = undefined>(
+    action: string,
+    handler: StationActionHandler<TVerified>,
+    options?: ProtectOptions<TVerified>,
+  ): RequestHandler {
+    if (
+      options !== undefined &&
+      (typeof options !== "object" ||
+        options === null ||
+        typeof options.preCommitVerify !== "function")
+    ) {
+      throw new StationError(
+        "INVALID_ARGUMENT",
+        500,
+        "protect options.preCommitVerify must be a function",
+      );
+    }
+    const preCommitVerify = options?.preCommitVerify;
     const runProtected = async (req: Request, res: Response): Promise<void> => {
       try {
         const now = getNow();
@@ -473,7 +526,23 @@ export function createStation(config: StationConfig): StationInstance {
           now,
         });
 
-        // Immediately consume nonce to block replay racing ahead of Phase 3
+        // Phase 2b (optional RAM-only pre-commit verification before consuming nonce or writing DB)
+        let verified = undefined as TVerified;
+        if (preCommitVerify !== undefined) {
+          verified = await preCommitVerify({
+            ownerAccountId: enrolled.ownerAccountId,
+            sheriffKid: sheriffCert.kid,
+            deputyKid: deputyCert.kid,
+            badge: verifiedBadge,
+            action,
+            plaintext: verifiedReq.plaintext,
+            caCrl,
+            minCrlNumber,
+            now,
+          });
+        }
+
+        // Phase 2c: Immediately consume nonce to block replay racing ahead of Phase 3
         if (!challengeCache.consume(outer.nonce, "pop", now.getTime())) {
           throw new StationError(
             "INVALID_CHALLENGE",
@@ -513,6 +582,7 @@ export function createStation(config: StationConfig): StationInstance {
           receiptJws: committed.receipt.jws,
           receiptHash: committed.receipt.hash,
           receiptSeq: committed.receipt.claims.seq,
+          verified,
         });
 
         const responseBytes = utf8Encode(JSON.stringify(result ?? {}));
@@ -546,7 +616,7 @@ export function createStation(config: StationConfig): StationInstance {
         void runProtected(req, res);
       });
     };
-  };
+  }
 
   return { store: config.store, challengeCache, router, protect };
 }

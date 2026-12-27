@@ -260,6 +260,9 @@ describe("@deputy/demo-station endpoints", () => {
       assert.equal(legalOk.status, 200);
       assert.equal(legalOk.json.verified, true);
       assert.equal(legalOk.json.filename, "nda.txt");
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 1);
+      // seq: 1 (payroll 200), 2 (labOk 200), 3 (labMissing 404 inside 2-arg handler), 4 (legalOk 200)
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 4);
 
       const legalTampered = await callProtected("/legal/verify", legalBadge, {
         docJws: docSig.jws,
@@ -267,19 +270,22 @@ describe("@deputy/demo-station endpoints", () => {
         deputyCertPem: deputy.pem,
       });
       assert.equal(legalTampered.status, 401);
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 1);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 4);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();
     }
   });
 
-  it("rejects POST /legal/verify when ca.crl rolls back below the persisted watermark", async () => {
+  it("reads ca.crl once per request and fails closed pre-commit on /legal/verify errors and rollback", async () => {
     const now = new Date("2026-12-23T06:00:00Z");
     const nowSec = Math.floor(now.getTime() / 1000);
 
     const caKeys = await generateSigningKeyPair();
     const sheriffKeys = await generateSigningKeyPair();
     const deputyKeys = await generateSigningKeyPair();
+    const signerKeys = await generateSigningKeyPair();
     const stationKeys = await generateSigningKeyPair();
 
     const ca = await createRootCa({ commonName: "Demo CA", keyPair: caKeys, now });
@@ -297,6 +303,15 @@ describe("@deputy/demo-station endpoints", () => {
       caPrivateKey: caKeys.privateKey,
       subjectPublicKey: deputyKeys.publicKey,
       commonName: "bob",
+      role: "deputy",
+      purpose: "sign",
+      now,
+    });
+    const revokedSigner = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: signerKeys.publicKey,
+      commonName: "charlie",
       role: "deputy",
       purpose: "sign",
       now,
@@ -321,6 +336,7 @@ describe("@deputy/demo-station endpoints", () => {
       caPrivateKey: caKeys.privateKey,
       crlNumber: 2,
       previousCrl: caCrl1.crl,
+      entries: [{ serialNumber: revokedSigner.serialNumber }],
       now,
     });
     const bcrl = await issueBadgeCrl({
@@ -331,7 +347,7 @@ describe("@deputy/demo-station endpoints", () => {
     });
 
     let activeCaCrlPem = caCrl2.pem;
-    let downgradeOnNextRead = false;
+    let caCrlReads = 0;
     const store = new StationStore(":memory:");
     store.enrollSheriff({
       sheriffKid: sheriff.kid,
@@ -349,12 +365,8 @@ describe("@deputy/demo-station endpoints", () => {
       pinnedRootFingerprint: ca.fingerprint,
       store,
       getCaCrlPem: () => {
-        const pem = activeCaCrlPem;
-        if (downgradeOnNextRead) {
-          downgradeOnNextRead = false;
-          activeCaCrlPem = caCrl1.pem;
-        }
-        return pem;
+        caCrlReads += 1;
+        return activeCaCrlPem;
       },
       getBadgeCrlJws: (kid) => (kid === sheriff.kid ? bcrl.jws : undefined),
       now: () => now,
@@ -438,25 +450,65 @@ describe("@deputy/demo-station endpoints", () => {
         documentBytes: docBytes,
         now,
       });
-      const payload = {
+      const validPayload = {
         docJws: docSig.jws,
         documentBase64: bytesToBase64(docBytes),
         deputyCertPem: deputy.pem,
       };
 
-      // Case 1: Phase 1 sees caCrl2 (commits watermark=2), then handler's second read sees caCrl1 -> 403 CRL_ROLLBACK
-      downgradeOnNextRead = true;
-      const inHandlerRollback = await callLegalVerify(legalBadge, payload, caCrl2.pem);
-      assert.equal(inHandlerRollback.status, 403);
-      assert.equal(inHandlerRollback.json.error, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
-      assert.equal(store.getCrlWatermark("ca"), 2);
-      const usesAfterHandlerRollback = store.getBadgeUseCount(legalBadge.claims.jti);
+      // Pre-commit failures burn 0 uses, write 0 receipts, leave watermark at 0, and read ca.crl once each
+      const badBase64 = await callLegalVerify(
+        legalBadge,
+        { ...validPayload, documentBase64: "%%%not-base64%%%" },
+        caCrl2.pem,
+      );
+      assert.equal(badBase64.status, 400);
+      assert.equal(badBase64.json.error, "INVALID_PAYLOAD");
+      assert.equal(caCrlReads, 1);
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 0);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 0);
+      assert.equal(store.getCrlWatermark("ca"), 0);
 
-      // Case 2: Subsequent request with downgraded caCrl1 fails closed at Phase 1 without burning another use
-      const phase1Rollback = await callLegalVerify(legalBadge, payload, caCrl1.pem);
-      assert.equal(phase1Rollback.status, 403);
-      assert.equal(phase1Rollback.json.error, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
-      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), usesAfterHandlerRollback);
+      const badCert = await callLegalVerify(
+        legalBadge,
+        { ...validPayload, deputyCertPem: "not-a-pem" },
+        caCrl2.pem,
+      );
+      assert.equal(badCert.status, 401);
+      assert.equal(caCrlReads, 2);
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 0);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 0);
+      assert.equal(store.getCrlWatermark("ca"), 0);
+
+      const revokedCertRes = await callLegalVerify(
+        legalBadge,
+        { ...validPayload, deputyCertPem: revokedSigner.pem },
+        caCrl2.pem,
+      );
+      assert.equal(revokedCertRes.status, 403);
+      assert.equal(revokedCertRes.json.error, DEPUTY_ERROR_CODES.CERT_REVOKED);
+      assert.equal(caCrlReads, 3);
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 0);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 0);
+      assert.equal(store.getCrlWatermark("ca"), 0);
+
+      // Valid request reads ca.crl strictly once, commits watermark=2, useCount=1, receiptSeq=1
+      caCrlReads = 0;
+      const okRes = await callLegalVerify(legalBadge, validPayload, caCrl2.pem);
+      assert.equal(okRes.status, 200);
+      assert.equal(caCrlReads, 1);
+      assert.equal(store.getCrlWatermark("ca"), 2);
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 1);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 1);
+
+      // Subsequent request with downgraded caCrl1 fails closed at Phase 1 without burning another use
+      activeCaCrlPem = caCrl1.pem;
+      const rollbackRes = await callLegalVerify(legalBadge, validPayload, caCrl1.pem);
+      assert.equal(rollbackRes.status, 403);
+      assert.equal(rollbackRes.json.error, DEPUTY_ERROR_CODES.CRL_ROLLBACK);
+      assert.equal(caCrlReads, 2);
+      assert.equal(store.getBadgeUseCount(legalBadge.claims.jti), 1);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();

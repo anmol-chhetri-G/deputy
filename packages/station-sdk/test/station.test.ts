@@ -985,4 +985,260 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       await h.close();
     }
   });
+
+  it("runs preCommitVerify before nonce consume and DB commit, passing Phase 1 CRL context and typed verified payload", async () => {
+    const now = new Date("2026-12-23T05:00:00Z");
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const caKeys = await generateSigningKeyPair();
+    const sheriffKeys = await generateSigningKeyPair();
+    const deputyKeys = await generateSigningKeyPair();
+    const stationKeys = await generateSigningKeyPair();
+
+    const ca = await createRootCa({ commonName: "Guard CA", keyPair: caKeys, now });
+    const sheriff = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: sheriffKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      now,
+    });
+    const deputy = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: deputyKeys.publicKey,
+      commonName: "bob",
+      role: "deputy",
+      purpose: "sign",
+      now,
+    });
+    const stationCert = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: stationKeys.publicKey,
+      commonName: "guard.station.local",
+      role: "station",
+      purpose: "sign",
+      now,
+    });
+    const caCrl1 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now,
+    });
+    const caCrl2 = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 2,
+      previousCrl: caCrl1.crl,
+      validDays: 7,
+      now,
+    });
+    const bcrl = await issueBadgeCrl({
+      sheriffPrivateKey: sheriffKeys.privateKey,
+      sheriffKid: sheriff.kid,
+      version: 1,
+      validSeconds: 3600,
+      now,
+    });
+
+    const store = new StationStore(":memory:");
+    store.enrollSheriff({
+      sheriffKid: sheriff.kid,
+      ownerAccountId: "acct-alice",
+      certPem: sheriff.pem,
+      now,
+    });
+    let caCrlReads = 0;
+    const station = createStation({
+      stationAud: "guard.station.local",
+      stationKid: stationCert.kid,
+      stationPrivateKey: stationKeys.privateKey,
+      stationCertRawDer: new Uint8Array(stationCert.cert.rawData),
+      rootCertPem: ca.pem,
+      pinnedRootFingerprint: ca.fingerprint,
+      store,
+      getCaCrlPem: () => {
+        caCrlReads += 1;
+        return caCrl2.pem;
+      },
+      getBadgeCrlJws: (kid) => (kid === sheriff.kid ? bcrl.jws : undefined),
+      now: () => now,
+    });
+
+    assert.throws(
+      () =>
+        station.protect("doc:verify", () => ({}), {
+          preCommitVerify: "nope" as unknown as () => unknown,
+        }),
+      (err: unknown) => err instanceof StationError && err.code === "INVALID_ARGUMENT",
+    );
+    assert.throws(
+      () =>
+        station.protect(
+          "doc:verify",
+          () => ({}),
+          null as unknown as { preCommitVerify: () => unknown },
+        ),
+      (err: unknown) => err instanceof StationError && err.code === "INVALID_ARGUMENT",
+    );
+
+    let handlerCalls = 0;
+    let seenCrlNumber = -1;
+    let seenMinCrlNumber = -1;
+    const app = express();
+    app.use("/deputy", station.router);
+    app.post(
+      "/guarded",
+      station.protect<{ tag: string }>(
+        "doc:verify",
+        (ctx) => {
+          handlerCalls += 1;
+          return {
+            tag: ctx.verified.tag,
+            useCount: ctx.useCount,
+            receiptSeq: ctx.receiptSeq,
+          };
+        },
+        {
+          preCommitVerify: async (ctx) => {
+            seenCrlNumber = ctx.caCrl.crlNumber;
+            seenMinCrlNumber = ctx.minCrlNumber;
+            const parsed = JSON.parse(utf8Decode(ctx.plaintext)) as { errKind?: string };
+            if (parsed.errKind === "station") {
+              throw new StationError("INVALID_PAYLOAD", 400, "bad payload");
+            }
+            if (parsed.errKind === "deputy") {
+              throw new DeputyError(DEPUTY_ERROR_CODES.CERT_REVOKED, "signer revoked");
+            }
+            return { tag: "verified-ok" };
+          },
+        },
+      ),
+    );
+
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      const badge = await issueBadge({
+        sheriffPrivateKey: sheriffKeys.privateKey,
+        sheriffKid: sheriff.kid,
+        deputySignKid: deputy.kid,
+        aud: "guard.station.local",
+        actions: ["doc:verify"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now,
+        x5c: [bytesToBase64(new Uint8Array(sheriff.cert.rawData))],
+      });
+
+      const chRes = await fetch(`${baseUrl}/deputy/challenge`, { method: "POST" });
+      assert.equal(chRes.status, 200);
+      const ch = (await chRes.json()) as { challengeJws: string; nonce: string };
+      const chHdr = peekJwsHeader(ch.challengeJws);
+      const stCert = await verifyCertificate({
+        cert: base64ToBytes(chHdr.x5c![0]!),
+        rootCert: ca.pem,
+        expectedRootFingerprint: ca.fingerprint,
+        crl: caCrl2.pem,
+        minCrlNumber: 2,
+        expectedRole: "station",
+        expectedPurpose: "sign",
+        now,
+      });
+      const vCh = await verifyChallenge({
+        challengeJws: ch.challengeJws,
+        stationPublicKey: stCert.publicKey,
+        expectedStationKid: stCert.kid,
+        expectedAud: "guard.station.local",
+        now,
+      });
+
+      const sendWithBody = async (bodyObj: Record<string, unknown>) => {
+        const pop = await createPopRequest({
+          deputySignPrivateKey: deputyKeys.privateKey,
+          deputySignKid: deputy.kid,
+          verifiedChallenge: vCh,
+          badgeJti: badge.claims.jti,
+          method: "POST",
+          path: "/guarded",
+          body: utf8Encode(JSON.stringify(bodyObj)),
+          now,
+          x5c: [bytesToBase64(new Uint8Array(deputy.cert.rawData))],
+        });
+        const res = await fetch(`${baseUrl}/guarded`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            nonce: ch.nonce,
+            badgeJws: badge.jws,
+            transcriptJws: pop.transcriptJws,
+            encryptedBody: {
+              iv: bytesToBase64Url(pop.encryptedBody.iv),
+              ciphertext: bytesToBase64Url(pop.encryptedBody.ciphertext),
+            },
+          }),
+        });
+        return { res, pop };
+      };
+
+      // 1. StationError inside preCommitVerify -> 400, 0 side effects, nonce stays reusable
+      const r1 = await sendWithBody({ errKind: "station" });
+      assert.equal(r1.res.status, 400);
+      assert.equal(((await r1.res.json()) as { error: string }).error, "INVALID_PAYLOAD");
+      assert.equal(caCrlReads, 1);
+      assert.equal(handlerCalls, 0);
+      assert.equal(store.getBadgeUseCount(badge.claims.jti), 0);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 0);
+      assert.equal(store.getCrlWatermark("ca"), 0);
+
+      // 2. DeputyError inside preCommitVerify -> 403, 0 side effects, same nonce still reusable
+      const r2 = await sendWithBody({ errKind: "deputy" });
+      assert.equal(r2.res.status, 403);
+      assert.equal(
+        ((await r2.res.json()) as { error: string }).error,
+        DEPUTY_ERROR_CODES.CERT_REVOKED,
+      );
+      assert.equal(caCrlReads, 2);
+      assert.equal(handlerCalls, 0);
+      assert.equal(store.getBadgeUseCount(badge.claims.jti), 0);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 0);
+      assert.equal(store.getCrlWatermark("ca"), 0);
+
+      // 3. Valid request reusing the exact same challenge nonce succeeds cleanly
+      const r3 = await sendWithBody({});
+      assert.equal(r3.res.status, 200);
+      const r3Json = (await r3.res.json()) as {
+        encryptedResponse: { iv: string; ciphertext: string };
+      };
+      const plain = await decryptSessionResponse(
+        r3.pop.resKey,
+        {
+          iv: base64UrlToBytes(r3Json.encryptedResponse.iv),
+          ciphertext: base64UrlToBytes(r3Json.encryptedResponse.ciphertext),
+        },
+        r3.pop.transcriptJws,
+      );
+      assert.deepEqual(JSON.parse(utf8Decode(plain)), {
+        tag: "verified-ok",
+        useCount: 1,
+        receiptSeq: 1,
+      });
+      assert.equal(caCrlReads, 3);
+      assert.equal(handlerCalls, 1);
+      assert.equal(seenCrlNumber, 2);
+      assert.equal(seenMinCrlNumber, 0);
+      assert.equal(store.getBadgeUseCount(badge.claims.jti), 1);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 1);
+      assert.equal(store.getCrlWatermark("ca"), 2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
 });
