@@ -1,6 +1,18 @@
 {
-  "name": "@deputy/cli",
+  "name": "@deputy-protocol/cli",
   "version": "0.1.0",
+  "description": "Unified deputy CLI for offline Registry CA, Badges, Badge CRLs, PoP HTTP requests, hybrid .seal files, detached document signing, and receipt auditing.",
+  "keywords": [
+    "deputy",
+    "cli",
+    "pki",
+    "x509",
+    "crl",
+    "capability",
+    "delegation",
+    "proof-of-possession",
+    "security"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -25,7 +37,7 @@
     "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import fs from 'node:fs'; fs.chmodSync('dist/index.js', 0o755);\""
   },
   "dependencies": {
-    "@deputy/core": "workspace:*",
+    "@deputy-protocol/core": "workspace:*",
     "commander": "^13.0.0"
   }
 }

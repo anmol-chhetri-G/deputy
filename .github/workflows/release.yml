@@ -33,15 +33,15 @@ jobs:
       - name: Pack release tarballs
         run: |
           mkdir -p release-artifacts
-          pnpm --filter @deputy/core pack --pack-destination release-artifacts
-          pnpm --filter @deputy/station-sdk pack --pack-destination release-artifacts
-          pnpm --filter @deputy/cli pack --pack-destination release-artifacts
+          pnpm --filter @deputy-protocol/core pack --pack-destination release-artifacts
+          pnpm --filter @deputy-protocol/station-sdk pack --pack-destination release-artifacts
+          pnpm --filter @deputy-protocol/cli pack --pack-destination release-artifacts
           cp LICENSE release-artifacts/LICENSE
           (cd release-artifacts && sha256sum *.tgz > SHA256SUMS.txt)
 
       # Creates a GitHub Release with tarballs and SHA-256 checksums.
-      # npm publishing can be added later via trusted publishing / NPM_TOKEN
-      # once the @deputy scope is claimed.
+      # npm publishing can be added later via Trusted Publishing (OIDC)
+      # once the packages are initially published under @deputy-protocol.
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

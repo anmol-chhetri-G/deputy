@@ -1,4 +1,4 @@
-import { DEPUTY_PROTOCOL_VERSION } from "@deputy/core";
+import { DEPUTY_PROTOCOL_VERSION } from "@deputy-protocol/core";
 
 export function getProtocolVersion(): number {
   return DEPUTY_PROTOCOL_VERSION;

@@ -1,6 +1,19 @@
 {
-  "name": "@deputy/core",
+  "name": "@deputy-protocol/core",
   "version": "0.1.0",
+  "description": "Pure WebCrypto protocol primitives for Deputy: strict JWS ES256, X.509/CRL PKI, hybrid .seal envelopes, scoped Badges, 2-round PoP sessions, hash-chained receipts, and detached doc signing.",
+  "keywords": [
+    "deputy",
+    "capability",
+    "delegation",
+    "webcrypto",
+    "jws",
+    "es256",
+    "x509",
+    "crl",
+    "proof-of-possession",
+    "security"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

@@ -1,6 +1,18 @@
 {
-  "name": "@deputy/station-sdk",
+  "name": "@deputy-protocol/station-sdk",
   "version": "0.1.0",
+  "description": "Fail-closed 3-phase Express 5 verifier, bounded RAM challenge cache, and node:sqlite WAL store for Deputy Stations.",
+  "keywords": [
+    "deputy",
+    "express",
+    "middleware",
+    "authorization",
+    "capability",
+    "delegation",
+    "proof-of-possession",
+    "sqlite",
+    "security"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -29,7 +41,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@deputy/core": "workspace:*"
+    "@deputy-protocol/core": "workspace:*"
   },
   "peerDependencies": {
     "express": "^5.1.0"

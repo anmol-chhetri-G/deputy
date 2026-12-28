@@ -15,7 +15,7 @@ import {
   issueChallenge,
   issueUseReceipt,
   parseCertificate,
-} from "@deputy/core";
+} from "@deputy-protocol/core";
 import { StationStore } from "../../../packages/station-sdk/dist/index.js";
 import { createDemoStationApp } from "../../demo-station/src/app.ts";
 
@@ -33,7 +33,7 @@ async function runCli(
   return JSON.parse(stdout) as Record<string, unknown>;
 }
 
-describe("@deputy/cli end-to-end workflow against demo-station", () => {
+describe("@deputy-protocol/cli end-to-end workflow against demo-station", () => {
   it("runs CA init/issue, badge issue/seal/unseal, BCRL, PoP request, doc sign/verify, file seal/unseal, audit pull, and key rotation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "deputy-cli-"));
     const pkiDir = join(dir, "pki");

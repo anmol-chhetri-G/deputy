@@ -1,5 +1,5 @@
 /**
- * Secure filesystem & password helpers for `@deputy/cli`.
+ * Secure filesystem & password helpers for `@deputy-protocol/cli`.
  * Private keystores are written atomically with mode `0600`.
  */
 
@@ -16,7 +16,7 @@ import {
   parseCertificate,
   randomBytes,
   bytesToHex,
-} from "@deputy/core";
+} from "@deputy-protocol/core";
 
 function writeAtomic(filePath: string, content: string | Uint8Array, mode: number): void {
   const dir = dirname(filePath);

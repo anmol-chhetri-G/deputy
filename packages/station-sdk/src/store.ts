@@ -1,5 +1,5 @@
 /**
- * `node:sqlite` (`DatabaseSync`, WAL mode) store for `@deputy/station-sdk`.
+ * `node:sqlite` (`DatabaseSync`, WAL mode) store for `@deputy-protocol/station-sdk`.
  *
  * Persists:
  * - explicit tenant bindings (`sheriff_kid -> owner_account_id`)
@@ -12,8 +12,8 @@
  */
 
 import { DatabaseSync } from "node:sqlite";
-import { issueUseReceipt } from "@deputy/core";
-import type { IssuedUseReceipt } from "@deputy/core";
+import { issueUseReceipt } from "@deputy-protocol/core";
+import type { IssuedUseReceipt } from "@deputy-protocol/core";
 
 export class StationError extends Error {
   readonly code: string;

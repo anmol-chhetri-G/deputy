@@ -197,7 +197,7 @@ importers:
 
   apps/cli:
     dependencies:
-      '@deputy/core':
+      '@deputy-protocol/core':
         specifier: workspace:*
         version: link:../../packages/core
       commander:
@@ -206,10 +206,10 @@ importers:
 
   apps/demo-station:
     dependencies:
-      '@deputy/core':
+      '@deputy-protocol/core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@deputy/station-sdk':
+      '@deputy-protocol/station-sdk':
         specifier: workspace:*
         version: link:../../packages/station-sdk
       express:
@@ -231,7 +231,7 @@ importers:
 
   packages/station-sdk:
     dependencies:
-      '@deputy/core':
+      '@deputy-protocol/core':
         specifier: workspace:*
         version: link:../core
     devDependencies:

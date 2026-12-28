@@ -30,7 +30,7 @@ import {
   verifyCertificate,
   verifyChallenge,
   verifyReceiptChain,
-} from "@deputy/core";
+} from "@deputy-protocol/core";
 import { ChallengeCache, StationError, StationStore, createStation } from "../src/index.ts";
 
 async function setupStationHarness(options?: {

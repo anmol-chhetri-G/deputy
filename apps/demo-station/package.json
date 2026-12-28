@@ -1,11 +1,11 @@
 {
-  "name": "@deputy/demo-station",
+  "name": "@deputy-protocol/demo-station",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@deputy/core": "workspace:*",
-    "@deputy/station-sdk": "workspace:*",
+    "@deputy-protocol/core": "workspace:*",
+    "@deputy-protocol/station-sdk": "workspace:*",
     "express": "^5.1.0"
   },
   "devDependencies": {

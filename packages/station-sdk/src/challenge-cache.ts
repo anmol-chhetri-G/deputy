@@ -6,7 +6,7 @@
  * new challenges are rejected (429) rather than evicting live user sessions.
  */
 
-import { CHALLENGE_TTL_MS } from "@deputy/core";
+import { CHALLENGE_TTL_MS } from "@deputy-protocol/core";
 import { StationError } from "./store.ts";
 
 export type ChallengeKind = "pop" | "audit";

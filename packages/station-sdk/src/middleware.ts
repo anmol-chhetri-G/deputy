@@ -41,8 +41,8 @@ import {
   verifyCaCrl,
   verifyCertificate,
   verifyJws,
-} from "@deputy/core";
-import type { Bytes, VerifiedBadge, VerifiedCrl } from "@deputy/core";
+} from "@deputy-protocol/core";
+import type { Bytes, VerifiedBadge, VerifiedCrl } from "@deputy-protocol/core";
 import { ChallengeCache } from "./challenge-cache.ts";
 import type { ChallengeCacheOptions } from "./challenge-cache.ts";
 import { StationError, StationStore } from "./store.ts";

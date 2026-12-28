@@ -21,11 +21,11 @@ import {
   utf8Encode,
   verifyCertificate,
   verifyChallenge,
-} from "@deputy/core";
-import { StationStore } from "@deputy/station-sdk";
+} from "@deputy-protocol/core";
+import { StationStore } from "@deputy-protocol/station-sdk";
 import { createDemoStationApp } from "../src/app.ts";
 
-describe("@deputy/demo-station endpoints", () => {
+describe("@deputy-protocol/demo-station endpoints", () => {
   it("serves health, payroll, tenant-isolated labs, and detached legal doc verification", async () => {
     const now = new Date("2026-12-23T06:00:00Z");
     const nowSec = Math.floor(now.getTime() / 1000);

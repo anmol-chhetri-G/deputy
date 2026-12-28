@@ -48,8 +48,8 @@ import {
   verifyUseReceipt,
   verifyAuditChallenge,
   verifyBadgeCrl,
-} from "@deputy/core";
-import type { LeafRole } from "@deputy/core";
+} from "@deputy-protocol/core";
+import type { LeafRole } from "@deputy-protocol/core";
 import {
   certPemToDerB64,
   readOptionalText,

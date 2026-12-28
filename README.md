@@ -48,7 +48,7 @@ flowchart TB
   subgraph Core ["Active Protocol and Reference Build"]
     S["Sheriff CLI<br/>Badges · Badge CRL · Audits"]
     D["Deputy CLI<br/>Unseals · Signs PoP and Docs"]
-    ST["Station<br/>@deputy/station-sdk + Demo App<br/>60s RAM Map · node:sqlite WAL"]
+    ST["Station<br/>@deputy-protocol/station-sdk + Demo App<br/>60s RAM Map · node:sqlite WAL"]
   end
 
   subgraph PlannedClients ["Planned Clients - Deputy Role"]
@@ -155,7 +155,7 @@ All cryptographic primitives use the native **Web Crypto API** (`globalThis.cryp
 
 ## Implementation Plan & Roadmap
 
-The repository is structured as a `pnpm` monorepo running TypeScript directly via Node 24+/26 native type-stripping (zero manual build step; `tsc --noEmit` in CI for strict type-checking).
+The repository is structured as a `pnpm` monorepo targeting **Node.js 24+ / 26**. Packages compile to `dist/*.js` + `dist/*.d.ts` via `pnpm build` (run automatically by `pnpm test:all` and CI) so consumers can install `@deputy-protocol/core`, `@deputy-protocol/station-sdk`, and `@deputy-protocol/cli` directly.
 
 ### Tier 1: Core Protocol Library (`packages/core`)
 - [x] Monorepo scaffold, strict `tsconfig.json` (`erasableSyntaxOnly`), smoke tests, and GitHub Actions CI
@@ -167,7 +167,7 @@ The repository is structured as a `pnpm` monorepo running TypeScript directly vi
 - [x] Dedicated security test suite covering artifact tampering, impersonation, revocation, replay, MITM, and quota-burn DoS
 
 ### Tier 2: Reference Station & CLI (`packages/station-sdk`, `apps/*`)
-- [x] `@deputy/station-sdk`: 3-phase fail-closed Express middleware, bounded RAM challenge map, `node:sqlite` WAL store
+- [x] `@deputy-protocol/station-sdk`: 3-phase fail-closed Express middleware, bounded RAM challenge map, `node:sqlite` WAL store
 - [x] `apps/demo-station`: Reference endpoints (Payroll, Healthcare Labs, Legal Document Verification)
 - [x] `apps/cli`: Unified `deputy` CLI for CA, Sheriff, Deputy, key rotation, document signing, and receipt auditing
 
@@ -183,8 +183,8 @@ The repository is structured as a `pnpm` monorepo running TypeScript directly vi
 ```text
 deputy/
 ├── packages/
-│   ├── core/            # Pure WebCrypto protocol library (@deputy/core)
-│   └── station-sdk/     # Fail-closed Express verifier & node:sqlite store (@deputy/station-sdk)
+│   ├── core/            # Pure WebCrypto protocol library (@deputy-protocol/core)
+│   └── station-sdk/     # Fail-closed Express verifier & node:sqlite store (@deputy-protocol/station-sdk)
 ├── apps/
 │   ├── cli/             # `deputy` CLI for CA, Sheriff, and Deputy workflows
 │   └── demo-station/    # Reference Station server demonstrating real-world use cases
@@ -192,8 +192,124 @@ deputy/
 │   ├── security/        # Automated attack and artifact-tampering verification suite
 │   └── integration/     # End-to-end multi-user protocol scenarios
 ├── docs/                # Architecture diagrams and design documentation
-└── .github/workflows/   # Automated typecheck and test CI on Node 26
+└── .github/workflows/   # CI (Node 24/26 build, test, pack) & tag-triggered Release workflow
 ```
+
+---
+
+### Using `@deputy-protocol/station-sdk` (`v0.1.0`) in Your Express 5 App
+
+Install from npm alongside `express` (`@deputy-protocol/core` is pulled in automatically):
+
+```bash
+npm install @deputy-protocol/station-sdk express@^5.1.0
+# Optional CLI:
+npm install -g @deputy-protocol/cli   # or run on demand with: npx @deputy-protocol/cli
+```
+
+*(Offline / pinned tarballs with `SHA256SUMS.txt` are also available on [GitHub Releases](https://github.com/anmol-chhetri-G/deputy/releases).)*
+
+Mount `station.router` under `/deputy`, enroll each Sheriff's `sheriff_kid -> owner_account_id` mapping, and wrap protected routes with `station.protect("<action>", handler)`. See [`apps/demo-station/src/server.ts`](apps/demo-station/src/server.ts) and [`apps/demo-station/src/app.ts`](apps/demo-station/src/app.ts) for a complete runnable example.
+
+```ts
+import express from "express";
+import { readFileSync } from "node:fs";
+import { decryptKeystore, parseCertificate, utf8Decode } from "@deputy-protocol/core";
+import { StationStore, createStation } from "@deputy-protocol/station-sdk";
+
+const stationKey = await decryptKeystore(
+  readFileSync("./station-sign.key.json", "utf8"),
+  process.env.DEPUTY_STATION_KEY_PASSWORD!,
+);
+const stationCert = parseCertificate(readFileSync("./station-sign.pem", "utf8"));
+
+const store = new StationStore("./station.db");
+store.enrollSheriff({
+  sheriffKid: "<sheriff-sign-kid>",
+  ownerAccountId: "acct-alice",
+  certPem: readFileSync("./sheriff-sign.pem", "utf8"),
+});
+
+const station = createStation({
+  stationAud: "my-api",
+  stationKid: stationKey.kid,
+  stationPrivateKey: stationKey.privateKey,
+  stationCertRawDer: new Uint8Array(stationCert.rawData),
+  rootCertPem: readFileSync("./ca.pem", "utf8"),
+  pinnedRootFingerprint: "<ca-sha256-hex-fingerprint>",
+  store,
+  getCaCrlPem: () => readFileSync("./ca.crl", "utf8"),
+  getBadgeCrlJws: (sheriffKid) => readFileSync(`./bcrl/${sheriffKid}.crl.jws`, "utf8"),
+});
+
+const app = express();
+app.use("/deputy", station.router);
+
+app.post(
+  "/orders/create",
+  station.protect("orders:create", (ctx) => {
+    const body = JSON.parse(utf8Decode(ctx.plaintext));
+    // ctx.ownerAccountId comes from SQLite, never from the request body
+    return {
+      ok: true,
+      ownerAccountId: ctx.ownerAccountId,
+      body,
+      useCount: ctx.useCount,
+      receiptSeq: ctx.receiptSeq,
+    };
+  }),
+);
+
+app.listen(3000, "127.0.0.1");
+```
+
+*(For extra crypto validation before quota is burned or a receipt is written — e.g., detached document verification — pass `{ preCommitVerify: async (ctx) => ... }` as the 3rd argument to `station.protect`.)*
+
+### CLI Quickstart (`deputy`)
+
+After running `pnpm build` in this repo (or install globally via `npm install -g @deputy-protocol/cli` for `deputy`, or run `npx @deputy-protocol/cli`):
+
+```bash
+# 1. Initialize offline Registry CA and issue identities
+node apps/cli/dist/index.js ca init --cn "Demo Root CA" --out ./pki/ca --password-env CA_PW
+node apps/cli/dist/index.js ca issue --ca-key ./pki/ca/ca.key.json --ca-cert ./pki/ca/ca.pem \
+  --ca-password-env CA_PW --cn "demo.station.local" --role station --out ./pki/station --password-env STATION_PW
+node apps/cli/dist/index.js ca issue --ca-key ./pki/ca/ca.key.json --ca-cert ./pki/ca/ca.pem \
+  --ca-password-env CA_PW --cn "Alice Sheriff" --role sheriff --out ./pki/sheriff --password-env SHERIFF_PW
+node apps/cli/dist/index.js ca issue --ca-key ./pki/ca/ca.key.json --ca-cert ./pki/ca/ca.pem \
+  --ca-password-env CA_PW --cn "Bot Deputy" --role deputy --out ./pki/deputy --password-env DEPUTY_PW
+
+# 2. Publish initial empty Badge CRL (version 1) for the Sheriff
+node apps/cli/dist/index.js bcrl issue --key ./pki/sheriff/sheriff-sign.key.json \
+  --cert ./pki/sheriff/sheriff-sign.pem --password-env SHERIFF_PW \
+  --crl-version 1 --out "./pki/bcrl/${SHERIFF_KID}.crl.jws"
+
+# 3. Issue + seal a scoped Badge, then unseal as the Deputy
+node apps/cli/dist/index.js badge issue --key ./pki/sheriff/sheriff-sign.key.json \
+  --cert ./pki/sheriff/sheriff-sign.pem --password-env SHERIFF_PW \
+  --deputy-cert ./pki/deputy/deputy-sign.pem \
+  --root-cert ./pki/ca/ca.pem --root-pin "$ROOT_PIN" --ca-crl ./pki/ca/ca.crl \
+  --aud demo-station --action payroll:submit --max-uses 2 --ttl-seconds 3600 \
+  --out ./badge.jws --seal-to ./pki/deputy/deputy-enc.pem --seal-out ./badge.seal
+
+node apps/cli/dist/index.js badge unseal --enc-key ./pki/deputy/deputy-enc.key.json \
+  --enc-cert ./pki/deputy/deputy-enc.pem --password-env DEPUTY_PW \
+  --in ./badge.seal --out ./badge-unsealed.jws --sender-kid "$SHERIFF_KID"
+
+# 4. Execute a PoP request (verifies Station cert, challenge, and signed receipt)
+node apps/cli/dist/index.js request send --url http://127.0.0.1:3000 --path /payroll/submit \
+  --badge ./badge-unsealed.jws --deputy-key ./pki/deputy/deputy-sign.key.json \
+  --deputy-cert ./pki/deputy/deputy-sign.pem --password-env DEPUTY_PW \
+  --root-cert ./pki/ca/ca.pem --root-pin "$ROOT_PIN" --ca-crl ./pki/ca/ca.crl \
+  --aud demo-station --body '{"employeeId":"emp-42","amount":1250,"period":"2026-12"}'
+
+# 5. Pull and verify the hash-chained receipt log
+node apps/cli/dist/index.js audit pull --url http://127.0.0.1:3000 \
+  --key ./pki/sheriff/sheriff-sign.key.json --cert ./pki/sheriff/sheriff-sign.pem \
+  --password-env SHERIFF_PW --root-cert ./pki/ca/ca.pem --root-pin "$ROOT_PIN" --ca-crl ./pki/ca/ca.crl
+```
+
+*(Other available commands: `ca revoke`, `ca rotate`, `bcrl issue --revoke`, `doc sign`, `doc verify`, `file seal`, `file unseal`, and `--body-file` on `request send`.)*
 
 ---
 
@@ -208,12 +324,13 @@ deputy/
 git clone https://github.com/anmol-chhetri-G/deputy.git
 cd deputy
 pnpm install
+pnpm build            # compile core, station-sdk, and cli to dist/
 pnpm typecheck        # strict tsc --noEmit (includes type-safety.test-d.ts)
 pnpm test             # package unit tests (core + station-sdk)
 pnpm test:apps        # demo-station and CLI end-to-end tests
 pnpm test:security    # GoogleTest-style negative fail-case suite
 pnpm test:integration # full Tier 1 protocol lifecycle test
-pnpm test:all         # runs all of the above
+pnpm test:all         # build + typecheck + all test suites
 ```
 
 ---
@@ -232,4 +349,4 @@ pnpm test:all         # runs all of the above
 
 Built on **RFC 5280** (X.509/CRL), **RFC 7515** (JWS), **RFC 5869** (HKDF), **RFC 7638** (JWK Thumbprints), **RFC 9180** (HPKE design reference), **RFC 9449** (DPoP), **NIST FIPS 186-5**, **SP 800-38D**, **SP 800-56A**, and the **W3C Web Cryptography API**.
 
-Licensed under the **MIT License**. See [`LICENSE`](LICENSE) for details.
+Licensed under the **Apache License 2.0**. See [`LICENSE`](LICENSE) for details.

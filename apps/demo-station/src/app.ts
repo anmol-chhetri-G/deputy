@@ -1,8 +1,8 @@
 /**
- * Reference Deputy Station Express app (`@deputy/demo-station`).
+ * Reference Deputy Station Express app (`@deputy-protocol/demo-station`).
  *
  * Demonstrates how any relying party wraps protected endpoints with
- * `@deputy/station-sdk`: Payroll, Healthcare Labs, and Legal Document Verification.
+ * `@deputy-protocol/station-sdk`: Payroll, Healthcare Labs, and Legal Document Verification.
  * Every handler executes strictly scoped to `ctx.ownerAccountId` from SQLite
  * after Phases 1-3 succeed fail-closed.
  */
@@ -14,9 +14,9 @@ import {
   utf8Decode,
   verifyCertificate,
   verifyDocument,
-} from "@deputy/core";
-import { StationError, createStation } from "@deputy/station-sdk";
-import type { StationConfig, StationInstance } from "@deputy/station-sdk";
+} from "@deputy-protocol/core";
+import { StationError, createStation } from "@deputy-protocol/station-sdk";
+import type { StationConfig, StationInstance } from "@deputy-protocol/station-sdk";
 
 export interface DemoStationConfig extends StationConfig {
   /** Optional synthetic tenant-scoped lab records for `/labs/read`. */

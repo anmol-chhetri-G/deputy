@@ -1,13 +1,13 @@
 /**
- * Standalone runner for `@deputy/demo-station`.
+ * Standalone runner for `@deputy-protocol/demo-station`.
  * Reads static `ca.crl` and `<DEPUTY_BCRL_DIR>/<sheriffKid>.crl.jws` on each
  * request so revocations take effect immediately without restarting the server.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { decryptKeystore, parseCertificate } from "@deputy/core";
-import { StationStore } from "@deputy/station-sdk";
+import { decryptKeystore, parseCertificate } from "@deputy-protocol/core";
+import { StationStore } from "@deputy-protocol/station-sdk";
 import { createDemoStationApp } from "./app.ts";
 
 const SAFE_KID_RE = /^[A-Za-z0-9_-]{1,128}$/;
