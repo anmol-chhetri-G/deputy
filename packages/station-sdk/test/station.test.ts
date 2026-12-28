@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
+import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   CHALLENGE_TTL_MS,
@@ -1236,6 +1237,318 @@ describe("@deputy/station-sdk: 3-phase fail-closed Express station", () => {
       assert.equal(store.getBadgeUseCount(badge.claims.jti), 1);
       assert.equal(store.getReceiptHead(sheriff.kid).seq, 1);
       assert.equal(store.getCrlWatermark("ca"), 2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
+
+  it("enforces watermark rollback inside BEGIN IMMEDIATE and preserves updated_at when unchanged", async () => {
+    const d1 = new Date("2026-12-23T05:00:00Z");
+    const d2 = new Date("2026-12-23T05:01:00Z");
+    const d3 = new Date("2026-12-23T05:02:00Z");
+    const d4 = new Date("2026-12-23T05:03:00Z");
+    const t1 = Math.floor(d1.getTime() / 1000);
+    const t3 = Math.floor(d3.getTime() / 1000);
+    const t4 = Math.floor(d4.getTime() / 1000);
+
+    const caKeys = await generateSigningKeyPair();
+    const sheriffKeys = await generateSigningKeyPair();
+    const deputyKeys = await generateSigningKeyPair();
+    const stationKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "WM CA", keyPair: caKeys, now: d1 });
+    const sheriff = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: sheriffKeys.publicKey,
+      commonName: "alice",
+      role: "sheriff",
+      purpose: "sign",
+      now: d1,
+    });
+    const deputy = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: deputyKeys.publicKey,
+      commonName: "bob",
+      role: "deputy",
+      purpose: "sign",
+      now: d1,
+    });
+    const stationCert = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: stationKeys.publicKey,
+      commonName: "wm.station.local",
+      role: "station",
+      purpose: "sign",
+      now: d1,
+    });
+    const bodySha256 = await sha256Base64Url(utf8Encode("{}"));
+    const store = new StationStore(":memory:");
+    const bcrlScope = `bcrl:${sheriff.kid}`;
+
+    const commit = (caCrlNumber: number | undefined, bcrlVersion: number | undefined, now: Date) =>
+      store.commitAuthorizedUse({
+        stationPrivateKey: stationKeys.privateKey,
+        stationKid: stationCert.kid,
+        badgeJti: "badge-wm-1",
+        sheriffKid: sheriff.kid,
+        deputyKid: deputy.kid,
+        ownerAccountId: "acct-alice",
+        maxUses: 5,
+        action: "payroll:submit",
+        method: "POST",
+        path: "/payroll/submit",
+        bodySha256,
+        caCrlNumber,
+        bcrlVersion,
+        now,
+      });
+
+    const getUpdatedAt = (scope: string) =>
+      (
+        store.db
+          .prepare("SELECT updated_at FROM crl_watermarks WHERE scope = ?")
+          .get(scope) as { updated_at: number } | undefined
+      )?.updated_at;
+
+    try {
+      for (const bad of [-1, 1.5, Number.NaN]) {
+        await assert.rejects(
+          () => commit(bad, 1, d1),
+          (err: unknown) =>
+            err instanceof StationError &&
+            err.code === "INVALID_ARGUMENT" &&
+            err.status === 400,
+        );
+        await assert.rejects(
+          () => commit(1, bad, d1),
+          (err: unknown) =>
+            err instanceof StationError &&
+            err.code === "INVALID_ARGUMENT" &&
+            err.status === 400,
+        );
+      }
+
+      // First commit sets both watermarks to 2 at t1; equal commit at t2 must not bump updated_at
+      await commit(2, 2, d1);
+      assert.equal(store.getCrlWatermark("ca"), 2);
+      assert.equal(store.getCrlWatermark(bcrlScope), 2);
+      assert.equal(getUpdatedAt("ca"), t1);
+      assert.equal(getUpdatedAt(bcrlScope), t1);
+
+      await commit(2, 2, d2);
+      assert.equal(getUpdatedAt("ca"), t1);
+      assert.equal(getUpdatedAt(bcrlScope), t1);
+
+      // Direct stale commits reject with 403 CRL_ROLLBACK / BCRL_ROLLBACK without side effects
+      await assert.rejects(
+        () => commit(1, 2, d2),
+        (err: unknown) =>
+          err instanceof StationError &&
+          err.code === "CRL_ROLLBACK" &&
+          err.status === 403,
+      );
+      await assert.rejects(
+        () => commit(2, 1, d2),
+        (err: unknown) =>
+          err instanceof StationError &&
+          err.code === "BCRL_ROLLBACK" &&
+          err.status === 403,
+      );
+      assert.equal(store.getBadgeUseCount("badge-wm-1"), 2);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 2);
+
+      // Concurrent queued commits: CRL #3 advances watermark; stale CRL #2 fails 403 CRL_ROLLBACK
+      const caRace = await Promise.allSettled([
+        commit(3, 3, d3),
+        commit(2, 3, d3),
+      ]);
+      assert.equal(caRace[0]?.status, "fulfilled");
+      assert.equal(caRace[1]?.status, "rejected");
+      if (caRace[1]?.status === "rejected") {
+        assert.ok(caRace[1].reason instanceof StationError);
+        assert.equal(caRace[1].reason.code, "CRL_ROLLBACK");
+        assert.equal(caRace[1].reason.status, 403);
+      }
+      assert.equal(store.getBadgeUseCount("badge-wm-1"), 3);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 3);
+      assert.equal(store.getCrlWatermark("ca"), 3);
+      assert.equal(getUpdatedAt("ca"), t3);
+
+      // Concurrent queued commits: BCRL #4 advances watermark; stale BCRL #3 fails 403 BCRL_ROLLBACK
+      const bcrlRace = await Promise.allSettled([
+        commit(3, 4, d4),
+        commit(3, 3, d4),
+      ]);
+      assert.equal(bcrlRace[0]?.status, "fulfilled");
+      assert.equal(bcrlRace[1]?.status, "rejected");
+      if (bcrlRace[1]?.status === "rejected") {
+        assert.ok(bcrlRace[1].reason instanceof StationError);
+        assert.equal(bcrlRace[1].reason.code, "BCRL_ROLLBACK");
+        assert.equal(bcrlRace[1].reason.status, 403);
+      }
+      assert.equal(store.getBadgeUseCount("badge-wm-1"), 4);
+      assert.equal(store.getReceiptHead(sheriff.kid).seq, 4);
+      assert.equal(store.getCrlWatermark(bcrlScope), 4);
+      assert.equal(getUpdatedAt(bcrlScope), t4);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rejects query strings on audit/protected routes and isolates audit/PoP challenge caches", async () => {
+    const h = await setupStationHarness();
+    try {
+      const { port } = new URL(h.baseUrl);
+      const rawPost = (path: string, body: string) =>
+        new Promise<{ status: number; json: { error?: string } }>((resolve, reject) => {
+          const req = httpRequest(
+            {
+              hostname: "127.0.0.1",
+              port: Number(port),
+              path,
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "content-length": Buffer.byteLength(body),
+              },
+            },
+            (res) => {
+              let data = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk) => {
+                data += chunk;
+              });
+              res.on("end", () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  json: JSON.parse(data) as { error?: string },
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+          req.write(body);
+          req.end();
+        });
+
+      const nowSec = Math.floor(h.getNow().getTime() / 1000);
+      const badge = await issueBadge({
+        sheriffPrivateKey: h.sheriffKeys.privateKey,
+        sheriffKid: h.sheriff.kid,
+        deputySignKid: h.deputy.kid,
+        aud: "payroll.station.local",
+        actions: ["payroll:submit"],
+        maxUses: 1,
+        exp: nowSec + 3600,
+        now: h.getNow(),
+        x5c: [bytesToBase64(new Uint8Array(h.sheriff.cert.rawData))],
+      });
+      const ch = await h.fetchChallenge();
+      const validReq = await h.buildRequest({
+        badgeJws: badge.jws,
+        challengeJws: ch.data.challengeJws,
+        nonce: ch.data.nonce,
+      });
+
+      // Use node:http so bare trailing '?' is preserved on the wire (WHATWG fetch strips it)
+      for (const badPath of [
+        "/deputy/audit/receipts?foo=bar",
+        "/deputy/audit/receipts?",
+        "/payroll/submit?foo=bar",
+        "/payroll/submit?",
+      ]) {
+        const res = await rawPost(
+          badPath,
+          badPath.startsWith("/payroll/") ? JSON.stringify(validReq.payload) : "{}",
+        );
+        assert.equal(res.status, 400);
+        assert.equal(res.json.error, "INVALID_REQUEST");
+      }
+      assert.equal(h.store.getBadgeUseCount(badge.claims.jti), 0);
+      assert.equal(h.store.getReceiptHead(h.sheriff.kid).seq, 0);
+    } finally {
+      await h.close();
+    }
+
+    // NEW-6: separate bounded caches with independent TTLs
+    const now = new Date("2026-12-23T05:00:00Z");
+    const caKeys = await generateSigningKeyPair();
+    const stationKeys = await generateSigningKeyPair();
+    const ca = await createRootCa({ commonName: "Cache CA", keyPair: caKeys, now });
+    const stationCert = await issueIdentityCert({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      subjectPublicKey: stationKeys.publicKey,
+      commonName: "cache.station.local",
+      role: "station",
+      purpose: "sign",
+      now,
+    });
+    const caCrl = await issueCaCrl({
+      caCert: ca.cert,
+      caPrivateKey: caKeys.privateKey,
+      crlNumber: 1,
+      validDays: 7,
+      now,
+    });
+    const store = new StationStore(":memory:");
+    const station = createStation({
+      stationAud: "cache.station.local",
+      stationKid: stationCert.kid,
+      stationPrivateKey: stationKeys.privateKey,
+      stationCertRawDer: new Uint8Array(stationCert.cert.rawData),
+      rootCertPem: ca.pem,
+      pinnedRootFingerprint: ca.fingerprint,
+      store,
+      getCaCrlPem: () => caCrl.pem,
+      getBadgeCrlJws: () => undefined,
+      challengeCacheOptions: { maxEntries: 1 },
+      auditChallengeCacheOptions: { maxEntries: 1, ttlMs: 10_000 },
+      now: () => now,
+    });
+    const app = express();
+    app.use("/deputy", station.router);
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      const a1 = await fetch(`${baseUrl}/deputy/audit/challenge`, { method: "POST" });
+      assert.equal(a1.status, 200);
+      const a1Json = (await a1.json()) as { challengeJws: string };
+      const a1Claims = JSON.parse(
+        utf8Decode(base64UrlToBytes(a1Json.challengeJws.split(".")[1]!)),
+      ) as { iat: number; exp: number };
+      assert.equal(a1Claims.exp - a1Claims.iat, 10);
+
+      const a2 = await fetch(`${baseUrl}/deputy/audit/challenge`, { method: "POST" });
+      assert.equal(a2.status, 429);
+      assert.equal(
+        ((await a2.json()) as { error: string }).error,
+        "CHALLENGE_CAPACITY_EXCEEDED",
+      );
+
+      // Filling auditChallengeCache does NOT block /deputy/challenge
+      const p1 = await fetch(`${baseUrl}/deputy/challenge`, { method: "POST" });
+      assert.equal(p1.status, 200);
+      const p1Json = (await p1.json()) as { challengeJws: string };
+      const p1Claims = JSON.parse(
+        utf8Decode(base64UrlToBytes(p1Json.challengeJws.split(".")[1]!)),
+      ) as { iat: number; exp: number };
+      assert.equal(p1Claims.exp - p1Claims.iat, 60);
+
+      const p2 = await fetch(`${baseUrl}/deputy/challenge`, { method: "POST" });
+      assert.equal(p2.status, 429);
+      assert.equal(
+        ((await p2.json()) as { error: string }).error,
+        "CHALLENGE_CAPACITY_EXCEEDED",
+      );
+
+      assert.equal(station.challengeCache.size, 1);
+      assert.equal(station.auditChallengeCache.size, 1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();

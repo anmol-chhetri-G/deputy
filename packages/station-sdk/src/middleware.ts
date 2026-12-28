@@ -75,6 +75,7 @@ export interface StationConfig {
     sheriffKid: string,
   ) => string | undefined | Promise<string | undefined>;
   readonly challengeCacheOptions?: ChallengeCacheOptions;
+  readonly auditChallengeCacheOptions?: ChallengeCacheOptions;
   readonly maxJsonBodyBytes?: string | number;
   readonly now?: () => Date;
 }
@@ -119,6 +120,7 @@ export type StationActionHandler<TVerified = undefined> = (
 export interface StationInstance {
   readonly store: StationStore;
   readonly challengeCache: ChallengeCache;
+  readonly auditChallengeCache: ChallengeCache;
   readonly router: Router;
   protect: {
     (action: string, handler: StationActionHandler<undefined>): RequestHandler;
@@ -210,10 +212,14 @@ function parseOuterRequestBody(body: unknown): {
 }
 
 export function createStation(config: StationConfig): StationInstance {
-  const challengeCache = new ChallengeCache(config.challengeCacheOptions);
+  const popCache = new ChallengeCache(config.challengeCacheOptions);
+  const auditCache = new ChallengeCache(
+    config.auditChallengeCacheOptions ?? config.challengeCacheOptions,
+  );
   const stationCertDerB64 = bytesToBase64(config.stationCertRawDer);
   const getNow = config.now ?? (() => new Date());
-  const challengeTtlSeconds = Math.floor(challengeCache.ttlMs / 1000);
+  const popChallengeTtlSeconds = Math.floor(popCache.ttlMs / 1000);
+  const auditChallengeTtlSeconds = Math.floor(auditCache.ttlMs / 1000);
 
   const loadVerifiedCaCrl = async (
     now: Date,
@@ -245,11 +251,11 @@ export function createStation(config: StationConfig): StationInstance {
         stationPrivateKey: config.stationPrivateKey,
         stationKid: config.stationKid,
         aud: config.stationAud,
-        ttlSeconds: challengeTtlSeconds,
+        ttlSeconds: popChallengeTtlSeconds,
         now,
         x5c: [stationCertDerB64],
       });
-      challengeCache.put(
+      popCache.put(
         issued.nonce,
         {
           kind: "pop",
@@ -276,11 +282,11 @@ export function createStation(config: StationConfig): StationInstance {
       const issued = await issueAuditChallenge({
         stationPrivateKey: config.stationPrivateKey,
         stationKid: config.stationKid,
-        ttlSeconds: challengeTtlSeconds,
+        ttlSeconds: auditChallengeTtlSeconds,
         now,
         x5c: [stationCertDerB64],
       });
-      challengeCache.put(
+      auditCache.put(
         issued.nonce,
         { kind: "audit", expiresAtMs: issued.expiresAtMs },
         now.getTime(),
@@ -298,6 +304,13 @@ export function createStation(config: StationConfig): StationInstance {
   // Authenticated Sheriff audit pull returning contiguous hash-chained receipts
   router.post("/audit/receipts", async (req: Request, res: Response) => {
     try {
+      if (req.originalUrl.includes("?")) {
+        throw new StationError(
+          "INVALID_REQUEST",
+          400,
+          "Query strings are not allowed on Deputy endpoints",
+        );
+      }
       const now = getNow();
       const body = req.body as Record<string, unknown> | undefined;
       if (
@@ -342,12 +355,12 @@ export function createStation(config: StationConfig): StationInstance {
         throw new StationError("UNENROLLED_SHERIFF", 403, "Sheriff is not enrolled on this Station");
       }
 
-      const cached = challengeCache.peek(body.nonce, "audit", now.getTime());
+      const cached = auditCache.peek(body.nonce, "audit", now.getTime());
       if (!cached) {
         throw new StationError("INVALID_CHALLENGE", 401, "Unknown or expired audit challenge");
       }
 
-      const requestPath = req.originalUrl.split("?")[0] ?? req.path;
+      const requestPath = req.originalUrl;
       const bodyDigest = await sha256Base64Url(
         utf8Encode(JSON.stringify({ nonce: body.nonce, afterSeq })),
       );
@@ -370,12 +383,12 @@ export function createStation(config: StationConfig): StationInstance {
         typeof payload.iat !== "number" ||
         !Number.isSafeInteger(payload.iat) ||
         payload.iat > nowSec + 30 ||
-        payload.iat < nowSec - (challengeTtlSeconds + 30)
+        payload.iat < nowSec - (auditChallengeTtlSeconds + 30)
       ) {
         throw new StationError("INVALID_TRANSCRIPT", 401, "Invalid audit pull proof");
       }
 
-      if (!challengeCache.consume(body.nonce, "audit", now.getTime())) {
+      if (!auditCache.consume(body.nonce, "audit", now.getTime())) {
         throw new StationError("INVALID_CHALLENGE", 401, "Audit challenge already used");
       }
 
@@ -423,6 +436,13 @@ export function createStation(config: StationConfig): StationInstance {
     const preCommitVerify = options?.preCommitVerify;
     const runProtected = async (req: Request, res: Response): Promise<void> => {
       try {
+        if (req.originalUrl.includes("?")) {
+          throw new StationError(
+            "INVALID_REQUEST",
+            400,
+            "Query strings are not allowed on Deputy endpoints",
+          );
+        }
         const now = getNow();
         // Phase 1 (RAM-only, 0 DB writes, 0 uses burned)
         const outer = parseOuterRequestBody(req.body);
@@ -498,7 +518,7 @@ export function createStation(config: StationConfig): StationInstance {
           now,
         });
 
-        const cached = challengeCache.peek(outer.nonce, "pop", now.getTime());
+        const cached = popCache.peek(outer.nonce, "pop", now.getTime());
         if (!cached?.ephemeralPrivateKey || !cached.ephemeralPublicKey) {
           throw new StationError(
             "INVALID_CHALLENGE",
@@ -508,7 +528,7 @@ export function createStation(config: StationConfig): StationInstance {
         }
 
         // Phase 2 (RAM-only: verify PoP, decrypt with transcript AAD, check hash, consume nonce)
-        const requestPath = req.originalUrl.split("?")[0] ?? req.path;
+        const requestPath = req.originalUrl;
         const verifiedReq = await verifyAndDecryptPopRequest({
           transcriptJws: outer.transcriptJws,
           encryptedBody: outer.encryptedBody,
@@ -522,7 +542,7 @@ export function createStation(config: StationConfig): StationInstance {
           stationEphemeralPrivateKey: cached.ephemeralPrivateKey,
           stationEphemeralPublicKey: cached.ephemeralPublicKey,
           challengeExpiresAtMs: cached.expiresAtMs,
-          challengeTtlSeconds,
+          challengeTtlSeconds: popChallengeTtlSeconds,
           now,
         });
 
@@ -543,7 +563,7 @@ export function createStation(config: StationConfig): StationInstance {
         }
 
         // Phase 2c: Immediately consume nonce to block replay racing ahead of Phase 3
-        if (!challengeCache.consume(outer.nonce, "pop", now.getTime())) {
+        if (!popCache.consume(outer.nonce, "pop", now.getTime())) {
           throw new StationError(
             "INVALID_CHALLENGE",
             401,
@@ -618,5 +638,11 @@ export function createStation(config: StationConfig): StationInstance {
     };
   }
 
-  return { store: config.store, challengeCache, router, protect };
+  return {
+    store: config.store,
+    challengeCache: popCache,
+    auditChallengeCache: auditCache,
+    router,
+    protect,
+  };
 }

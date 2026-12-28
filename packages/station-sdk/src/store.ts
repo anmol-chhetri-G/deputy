@@ -245,6 +245,35 @@ export class StationStore {
   async commitAuthorizedUse(
     params: CommitAuthorizedUseParams,
   ): Promise<CommittedUse> {
+    const rawCaCrlNumber = params.caCrlNumber;
+    const rawBcrlVersion = params.bcrlVersion;
+    const caCrlNumber = rawCaCrlNumber === 0 ? 0 : rawCaCrlNumber;
+    const bcrlVersion = rawBcrlVersion === 0 ? 0 : rawBcrlVersion;
+    if (
+      caCrlNumber !== undefined &&
+      (typeof caCrlNumber !== "number" ||
+        !Number.isSafeInteger(caCrlNumber) ||
+        caCrlNumber < 0)
+    ) {
+      throw new StationError(
+        "INVALID_ARGUMENT",
+        400,
+        "caCrlNumber must be a non-negative safe integer",
+      );
+    }
+    if (
+      bcrlVersion !== undefined &&
+      (typeof bcrlVersion !== "number" ||
+        !Number.isSafeInteger(bcrlVersion) ||
+        bcrlVersion < 0)
+    ) {
+      throw new StationError(
+        "INVALID_ARGUMENT",
+        400,
+        "bcrlVersion must be a non-negative safe integer",
+      );
+    }
+
     let release!: () => void;
     const prev = this.#commitQueue;
     this.#commitQueue = new Promise<void>((resolve) => {
@@ -327,6 +356,26 @@ export class StationStore {
             "Receipt chain head changed concurrently",
           );
         }
+        if (caCrlNumber !== undefined) {
+          const currentCa = this.getCrlWatermark("ca");
+          if (caCrlNumber < currentCa) {
+            throw new StationError(
+              "CRL_ROLLBACK",
+              403,
+              `CA CRL number ${caCrlNumber} is older than required watermark ${currentCa}`,
+            );
+          }
+        }
+        if (bcrlVersion !== undefined) {
+          const currentBcrl = this.getCrlWatermark(`bcrl:${params.sheriffKid}`);
+          if (bcrlVersion < currentBcrl) {
+            throw new StationError(
+              "BCRL_ROLLBACK",
+              403,
+              `Badge CRL version ${bcrlVersion} is older than required watermark ${currentBcrl}`,
+            );
+          }
+        }
 
         if (!row) {
           this.db
@@ -343,11 +392,11 @@ export class StationStore {
             .run(nextCount, nowSec, params.badgeJti);
         }
 
-        if (params.caCrlNumber !== undefined) {
-          this.upsertWatermark("ca", params.caCrlNumber, nowSec);
+        if (caCrlNumber !== undefined) {
+          this.upsertWatermark("ca", caCrlNumber, nowSec);
         }
-        if (params.bcrlVersion !== undefined) {
-          this.upsertWatermark(`bcrl:${params.sheriffKid}`, params.bcrlVersion, nowSec);
+        if (bcrlVersion !== undefined) {
+          this.upsertWatermark(`bcrl:${params.sheriffKid}`, bcrlVersion, nowSec);
         }
 
         this.db
@@ -378,7 +427,10 @@ export class StationStore {
          VALUES (?, ?, ?)
          ON CONFLICT(scope) DO UPDATE SET
            min_version = MAX(min_version, excluded.min_version),
-           updated_at = excluded.updated_at`,
+           updated_at = CASE
+             WHEN excluded.min_version > min_version THEN excluded.updated_at
+             ELSE updated_at
+           END`,
       )
       .run(scope, version, nowSec);
   }
