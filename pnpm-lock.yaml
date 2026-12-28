@@ -234,13 +234,13 @@ importers:
       '@deputy/core':
         specifier: workspace:*
         version: link:../core
-      express:
-        specifier: ^5.1.0
-        version: 5.3.0
     devDependencies:
       '@types/express':
         specifier: ^5.0.0
         version: 5.0.6
+      express:
+        specifier: ^5.1.0
+        version: 5.3.0
 
 packages:
 
