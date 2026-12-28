@@ -12,6 +12,7 @@ import {
   computeReceiptHash,
   decryptKeystore,
   issueAuditChallenge,
+  issueChallenge,
   issueUseReceipt,
   parseCertificate,
 } from "@deputy/core";
@@ -101,6 +102,9 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
           "--cert", join(pkiDir, "sheriff-sign.pem"),
           "--password-env", "DEPUTY_ACTOR_PW",
           "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--root-cert", join(pkiDir, "ca.pem"),
+          "--root-pin", rootPin,
+          "--ca-crl", join(pkiDir, "ca.crl"),
           "--aud", "demo.station.local",
           "--action", "payroll:submit", "doc:sign",
           "--max-uses", "2",
@@ -186,6 +190,9 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
           env,
         );
         assert.equal((reqOut.response as { status: string }).status, "submitted");
+        assert.equal(reqOut.receiptVerified, true);
+        assert.equal(reqOut.receiptSeq, 1);
+        assert.match(reqOut.receiptHash as string, /^[A-Za-z0-9_-]{43}$/);
 
         const auditOut = await runCli(
           [
@@ -426,6 +433,9 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
       await runCli([
         "file", "seal",
         "--to", join(pkiDir, "deputy-enc.pem"),
+        "--root-cert", join(pkiDir, "ca.pem"),
+        "--root-pin", rootPin,
+        "--ca-crl", join(pkiDir, "ca.crl"),
         "--in", secretPath,
         "--out", join(dir, "secret.seal"),
       ]);
@@ -841,6 +851,9 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
           "--cert", join(pkiDir, "sheriff-sign.pem"),
           "--password-env", "DEPUTY_ACTOR_PW",
           "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--root-cert", join(pkiDir, "ca.pem"),
+          "--root-pin", rootPin,
+          "--ca-crl", join(pkiDir, "ca.crl"),
           "--aud", "demo.station.local",
           "--action", "payroll:submit",
           "--max-uses", "2",
@@ -1130,6 +1143,592 @@ describe("@deputy/cli end-to-end workflow against demo-station", () => {
         await assert.rejects(
           () => runCli(baseAuditArgs(stubUrl), env),
           /Audit response head mismatch/,
+        );
+      } finally {
+        await new Promise<void>((resolve) => stub.close(() => resolve()));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces CLI-2, CLI-3, --body-file, parseStrictInt, and audit pull hash/range guards", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "deputy-cli-hardening-"));
+    const pkiDir = join(dir, "pki");
+    const env = {
+      DEPUTY_CA_PW: "ca-pass-123",
+      DEPUTY_ACTOR_PW: "actor-pass-123",
+    };
+
+    try {
+      const caInit = await runCli(
+        ["ca", "init", "--cn", "Deputy Root", "--out", pkiDir, "--password-env", "DEPUTY_CA_PW"],
+        env,
+      );
+      const rootPin = caInit.fingerprint as string;
+      const wrongPin = "0".repeat(64);
+      const fakeHash = "A".repeat(43);
+
+      const sheriffIssued = await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "alice",
+          "--role", "sheriff",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      const deputyIssued = await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "bob",
+          "--role", "deputy",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+      await runCli(
+        [
+          "ca", "issue",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--cn", "demo.station.local",
+          "--role", "station",
+          "--out", pkiDir,
+          "--password-env", "DEPUTY_ACTOR_PW",
+        ],
+        env,
+      );
+
+      // 1. parseStrictInt rejects trailing garbage / decimals across --max-uses, --crl-number, --min-crl-number
+      for (const badInt of ["2abc", "1.5"]) {
+        const badBadgeOut = join(dir, `badge-bad-${badInt}.jws`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "badge", "issue",
+                "--key", join(pkiDir, "sheriff-sign.key.json"),
+                "--cert", join(pkiDir, "sheriff-sign.pem"),
+                "--password-env", "DEPUTY_ACTOR_PW",
+                "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+                "--root-cert", join(pkiDir, "ca.pem"),
+                "--root-pin", rootPin,
+                "--ca-crl", join(pkiDir, "ca.crl"),
+                "--aud", "demo.station.local",
+                "--action", "payroll:submit",
+                "--max-uses", badInt,
+                "--out", badBadgeOut,
+              ],
+              env,
+            ),
+          /max-uses must be a positive safe integer/,
+        );
+        assert.equal(existsSync(badBadgeOut), false);
+
+        const badCrlOut = join(dir, `crl-bad-${badInt}.crl`);
+        await assert.rejects(
+          () =>
+            runCli(
+              [
+                "ca", "revoke",
+                "--ca-key", join(pkiDir, "ca.key.json"),
+                "--ca-cert", join(pkiDir, "ca.pem"),
+                "--ca-password-env", "DEPUTY_CA_PW",
+                "--serial", deputyIssued.encSerial as string,
+                "--crl-number", badInt,
+                "--prev-crl", join(pkiDir, "ca.crl"),
+                "--out", badCrlOut,
+              ],
+              env,
+            ),
+          /crl-number must be a positive safe integer/,
+        );
+        assert.equal(existsSync(badCrlOut), false);
+
+        const badSealOut = join(dir, `seal-bad-${badInt}.seal`);
+        const dummyIn = join(dir, "dummy.bin");
+        writeFileSync(dummyIn, "payload");
+        await assert.rejects(
+          () =>
+            runCli([
+              "file", "seal",
+              "--to", join(pkiDir, "deputy-enc.pem"),
+              "--root-cert", join(pkiDir, "ca.pem"),
+              "--root-pin", rootPin,
+              "--ca-crl", join(pkiDir, "ca.crl"),
+              "--min-crl-number", badInt,
+              "--in", dummyIn,
+              "--out", badSealOut,
+            ]),
+          /min-crl-number must be a non-negative safe integer/,
+        );
+        assert.equal(existsSync(badSealOut), false);
+      }
+
+      // 2. CLI-2: unpaired --seal-to, wrong --root-pin, and revoked certs write zero output
+      const unpairedBadgeOut = join(dir, "unpaired-badge.jws");
+      await assert.rejects(
+        () =>
+          runCli(
+            [
+              "badge", "issue",
+              "--key", join(pkiDir, "sheriff-sign.key.json"),
+              "--cert", join(pkiDir, "sheriff-sign.pem"),
+              "--password-env", "DEPUTY_ACTOR_PW",
+              "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+              "--root-cert", join(pkiDir, "ca.pem"),
+              "--root-pin", rootPin,
+              "--ca-crl", join(pkiDir, "ca.crl"),
+              "--aud", "demo.station.local",
+              "--action", "payroll:submit",
+              "--max-uses", "2",
+              "--seal-to", join(pkiDir, "deputy-enc.pem"),
+              "--out", unpairedBadgeOut,
+            ],
+            env,
+          ),
+        /--seal-to and --seal-out must be provided together/,
+      );
+      assert.equal(existsSync(unpairedBadgeOut), false);
+
+      const wrongPinBadgeOut = join(dir, "wrong-pin-badge.jws");
+      await assert.rejects(
+        () =>
+          runCli(
+            [
+              "badge", "issue",
+              "--key", join(pkiDir, "sheriff-sign.key.json"),
+              "--cert", join(pkiDir, "sheriff-sign.pem"),
+              "--password-env", "DEPUTY_ACTOR_PW",
+              "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+              "--root-cert", join(pkiDir, "ca.pem"),
+              "--root-pin", wrongPin,
+              "--ca-crl", join(pkiDir, "ca.crl"),
+              "--aud", "demo.station.local",
+              "--action", "payroll:submit",
+              "--max-uses", "2",
+              "--out", wrongPinBadgeOut,
+            ],
+            env,
+          ),
+        /pin|fingerprint|UNTRUSTED_ROOT/i,
+      );
+      assert.equal(existsSync(wrongPinBadgeOut), false);
+
+      const secretIn = join(dir, "secret.txt");
+      writeFileSync(secretIn, "top-secret");
+      const wrongPinSealOut = join(dir, "wrong-pin.seal");
+      await assert.rejects(
+        () =>
+          runCli([
+            "file", "seal",
+            "--to", join(pkiDir, "deputy-enc.pem"),
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", wrongPin,
+            "--ca-crl", join(pkiDir, "ca.crl"),
+            "--in", secretIn,
+            "--out", wrongPinSealOut,
+          ]),
+        /pin|fingerprint|UNTRUSTED_ROOT/i,
+      );
+      assert.equal(existsSync(wrongPinSealOut), false);
+
+      // Issue valid badge before revocations
+      const badgePath = join(dir, "badge.jws");
+      const badgeIssued = await runCli(
+        [
+          "badge", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--root-cert", join(pkiDir, "ca.pem"),
+          "--root-pin", rootPin,
+          "--ca-crl", join(pkiDir, "ca.crl"),
+          "--aud", "demo.station.local",
+          "--action", "payroll:submit",
+          "--max-uses", "3",
+          "--out", badgePath,
+        ],
+        env,
+      );
+      const badge2Path = join(dir, "badge2.jws");
+      await runCli(
+        [
+          "badge", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+          "--root-cert", join(pkiDir, "ca.pem"),
+          "--root-pin", rootPin,
+          "--ca-crl", join(pkiDir, "ca.crl"),
+          "--aud", "demo.station.local",
+          "--action", "payroll:submit",
+          "--max-uses", "2",
+          "--out", badge2Path,
+        ],
+        env,
+      );
+
+      // Revoke deputy enc cert (ca.crl #2) -> badge --seal-to and file seal reject with no output
+      const caCrl2Path = join(dir, "ca-crl-2.crl");
+      await runCli(
+        [
+          "ca", "revoke",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--serial", deputyIssued.encSerial as string,
+          "--crl-number", "2",
+          "--prev-crl", join(pkiDir, "ca.crl"),
+          "--out", caCrl2Path,
+        ],
+        env,
+      );
+      const revokedSealBadgeOut = join(dir, "revoked-seal-badge.jws");
+      const revokedSealOut = join(dir, "revoked-badge.seal");
+      await assert.rejects(
+        () =>
+          runCli(
+            [
+              "badge", "issue",
+              "--key", join(pkiDir, "sheriff-sign.key.json"),
+              "--cert", join(pkiDir, "sheriff-sign.pem"),
+              "--password-env", "DEPUTY_ACTOR_PW",
+              "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+              "--root-cert", join(pkiDir, "ca.pem"),
+              "--root-pin", rootPin,
+              "--ca-crl", caCrl2Path,
+              "--aud", "demo.station.local",
+              "--action", "payroll:submit",
+              "--max-uses", "1",
+              "--seal-to", join(pkiDir, "deputy-enc.pem"),
+              "--seal-out", revokedSealOut,
+              "--out", revokedSealBadgeOut,
+            ],
+            env,
+          ),
+        /revoked/i,
+      );
+      assert.equal(existsSync(revokedSealBadgeOut), false);
+      assert.equal(existsSync(revokedSealOut), false);
+
+      const revokedFileSealOut = join(dir, "revoked-file.seal");
+      await assert.rejects(
+        () =>
+          runCli([
+            "file", "seal",
+            "--to", join(pkiDir, "deputy-enc.pem"),
+            "--root-cert", join(pkiDir, "ca.pem"),
+            "--root-pin", rootPin,
+            "--ca-crl", caCrl2Path,
+            "--in", secretIn,
+            "--out", revokedFileSealOut,
+          ]),
+        /revoked/i,
+      );
+      assert.equal(existsSync(revokedFileSealOut), false);
+
+      // 3. audit pull hash format & pinnedSeq < afterSeq guards
+      const dummyUrl = "http://127.0.0.1:1";
+      const baseAudit = (extra: string[]) => [
+        "audit", "pull",
+        "--url", dummyUrl,
+        "--key", join(pkiDir, "sheriff-sign.key.json"),
+        "--cert", join(pkiDir, "sheriff-sign.pem"),
+        "--password-env", "DEPUTY_ACTOR_PW",
+        "--root-cert", join(pkiDir, "ca.pem"),
+        "--root-pin", rootPin,
+        "--ca-crl", join(pkiDir, "ca.crl"),
+        ...extra,
+      ];
+      await assert.rejects(
+        () => runCli(baseAudit(["--after-seq", "1", "--after-hash", "not-43-chars"]), env),
+        /43-char base64url/,
+      );
+      await assert.rejects(
+        () =>
+          runCli(
+            baseAudit(["--pinned-seq", "1", "--pinned-hash", "not-43-chars"]),
+            env,
+          ),
+        /43-char base64url/,
+      );
+      await assert.rejects(
+        () =>
+          runCli(
+            baseAudit([
+              "--after-seq", "2",
+              "--after-hash", fakeHash,
+              "--pinned-seq", "1",
+              "--pinned-hash", fakeHash,
+            ]),
+            env,
+          ),
+        /--pinned-seq cannot be less than --after-seq/,
+      );
+
+      // 4. Live demo-station: --body / --body-file XOR, --body-file happy path, BCRL & CA revocations
+      const bcrlV1Path = join(dir, "bcrl-v1.jws");
+      await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "1",
+          "--out", bcrlV1Path,
+        ],
+        env,
+      );
+      const bcrlV2Path = join(dir, "bcrl-v2.jws");
+      await runCli(
+        [
+          "bcrl", "issue",
+          "--key", join(pkiDir, "sheriff-sign.key.json"),
+          "--cert", join(pkiDir, "sheriff-sign.pem"),
+          "--password-env", "DEPUTY_ACTOR_PW",
+          "--crl-version", "2",
+          "--prev-bcrl", bcrlV1Path,
+          "--revoke", badgeIssued.jti as string,
+          "--out", bcrlV2Path,
+        ],
+        env,
+      );
+      const caCrl3Path = join(dir, "ca-crl-3.crl");
+      await runCli(
+        [
+          "ca", "revoke",
+          "--ca-key", join(pkiDir, "ca.key.json"),
+          "--ca-cert", join(pkiDir, "ca.pem"),
+          "--ca-password-env", "DEPUTY_CA_PW",
+          "--serial", deputyIssued.signSerial as string,
+          "--crl-number", "3",
+          "--prev-crl", caCrl2Path,
+          "--out", caCrl3Path,
+        ],
+        env,
+      );
+
+      const stationKey = await decryptKeystore(
+        readFileSync(join(pkiDir, "station-sign.key.json"), "utf8"),
+        env.DEPUTY_ACTOR_PW,
+      );
+      const sheriffKey = await decryptKeystore(
+        readFileSync(join(pkiDir, "sheriff-sign.key.json"), "utf8"),
+        env.DEPUTY_ACTOR_PW,
+      );
+      const stationCert = parseCertificate(readFileSync(join(pkiDir, "station-sign.pem"), "utf8"));
+      const stationCertB64 = bytesToBase64(new Uint8Array(stationCert.rawData));
+      const store = new StationStore(":memory:");
+      store.enrollSheriff({
+        sheriffKid: sheriffIssued.signKid as string,
+        ownerAccountId: "acct-alice",
+        certPem: readFileSync(join(pkiDir, "sheriff-sign.pem"), "utf8"),
+      });
+
+      let activeCaCrlPath = join(pkiDir, "ca.crl");
+      let activeBcrlPath = bcrlV1Path;
+      const { app } = createDemoStationApp({
+        stationAud: "demo.station.local",
+        stationKid: stationKey.kid,
+        stationPrivateKey: stationKey.privateKey,
+        stationCertRawDer: new Uint8Array(stationCert.rawData),
+        rootCertPem: readFileSync(join(pkiDir, "ca.pem"), "utf8"),
+        pinnedRootFingerprint: rootPin,
+        store,
+        getCaCrlPem: () => readFileSync(activeCaCrlPath, "utf8"),
+        getBadgeCrlJws: () => readFileSync(activeBcrlPath, "utf8"),
+      });
+      const server = app.listen(0, "127.0.0.1");
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const bodyFilePath = join(dir, "body.json");
+      const bodyJson = '{"employeeId":"emp-9","amount":450,"period":"2026-W52"}';
+      writeFileSync(bodyFilePath, bodyJson);
+
+      const baseSend = (url: string, opts: { badge?: string; rootPin?: string; caCrl?: string; extra?: string[] } = {}) => [
+        "request", "send",
+        "--url", url,
+        "--path", "/payroll/submit",
+        "--badge", opts.badge ?? badgePath,
+        "--deputy-key", join(pkiDir, "deputy-sign.key.json"),
+        "--deputy-cert", join(pkiDir, "deputy-sign.pem"),
+        "--password-env", "DEPUTY_ACTOR_PW",
+        "--root-cert", join(pkiDir, "ca.pem"),
+        "--root-pin", opts.rootPin ?? rootPin,
+        "--ca-crl", opts.caCrl ?? join(pkiDir, "ca.crl"),
+        "--aud", "demo.station.local",
+        ...(opts.extra ?? []),
+      ];
+
+      try {
+        await assert.rejects(
+          () => runCli(baseSend(baseUrl), env),
+          /Provide exactly one of --body or --body-file/,
+        );
+        await assert.rejects(
+          () =>
+            runCli(
+              baseSend(baseUrl, { extra: ["--body", bodyJson, "--body-file", bodyFilePath] }),
+              env,
+            ),
+          /Provide exactly one of --body or --body-file/,
+        );
+
+        const bodyFileOut = await runCli(
+          baseSend(baseUrl, { extra: ["--body-file", bodyFilePath] }),
+          env,
+        );
+        assert.equal((bodyFileOut.response as { status: string }).status, "submitted");
+        assert.equal(bodyFileOut.receiptVerified, true);
+        assert.equal(bodyFileOut.receiptSeq, 1);
+        assert.match(bodyFileOut.receiptHash as string, /^[A-Za-z0-9_-]{43}$/);
+
+        // BCRL revocation blocks request send with 403 BADGE_REVOKED
+        activeBcrlPath = bcrlV2Path;
+        await assert.rejects(
+          () => runCli(baseSend(baseUrl, { extra: ["--body-file", bodyFilePath] }), env),
+          /BADGE_REVOKED/,
+        );
+
+        // CA revocation blocks request send with 403 CERT_REVOKED
+        activeCaCrlPath = caCrl3Path;
+        await assert.rejects(
+          () =>
+            runCli(
+              baseSend(baseUrl, {
+                badge: badge2Path,
+                caCrl: caCrl3Path,
+                extra: ["--body-file", bodyFilePath],
+              }),
+              env,
+            ),
+          /CERT_REVOKED/,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        store.close();
+      }
+
+      // 5. Stub server tests: wrong root pin, tampered ch.nonce, wrong-signer & mismatched receiptJws
+      type ReqStubMode = "wrong-pin" | "tampered-nonce" | "wrong-signer-receipt" | "wrong-claim-receipt";
+      let stubMode: ReqStubMode = "wrong-pin";
+      let protectedHit = false;
+      const forgedSignerReceipt = await issueUseReceipt({
+        stationPrivateKey: sheriffKey.privateKey,
+        stationKid: sheriffKey.kid,
+        seq: 1,
+        prevHash: null,
+        badgeJti: badgeIssued.jti as string,
+        sheriffKid: sheriffIssued.signKid as string,
+        deputyKid: deputyIssued.signKid as string,
+        ownerAccountId: "acct-alice",
+        action: "payroll:submit",
+        method: "POST",
+        path: "/payroll/submit",
+        bodySha256: fakeHash,
+        useCount: 1,
+      });
+      const mismatchedClaimReceipt = await issueUseReceipt({
+        stationPrivateKey: stationKey.privateKey,
+        stationKid: stationKey.kid,
+        seq: 1,
+        prevHash: null,
+        badgeJti: badgeIssued.jti as string,
+        sheriffKid: sheriffIssued.signKid as string,
+        deputyKid: deputyIssued.signKid as string,
+        ownerAccountId: "acct-alice",
+        action: "payroll:submit",
+        method: "POST",
+        path: "/wrong-path",
+        bodySha256: fakeHash,
+        useCount: 1,
+        x5c: [stationCertB64],
+      });
+
+      const stub = createServer(async (req, res) => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/deputy/challenge") {
+          const ch = await issueChallenge({
+            stationPrivateKey: stationKey.privateKey,
+            stationKid: stationKey.kid,
+            aud: "demo.station.local",
+            ttlSeconds: 60,
+            x5c: [stationCertB64],
+          });
+          res.end(
+            JSON.stringify({
+              challengeJws: ch.jws,
+              nonce: stubMode === "tampered-nonce" ? "tampered-nonce" : ch.nonce,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/payroll/submit") {
+          protectedHit = true;
+          const receiptJws =
+            stubMode === "wrong-signer-receipt"
+              ? forgedSignerReceipt.jws
+              : mismatchedClaimReceipt.jws;
+          res.end(
+            JSON.stringify({
+              encryptedResponse: { iv: "AAAAAAAAAAAAAAAA", ciphertext: "AAAAAAAAAAAAAAAAAAAAAA" },
+              receiptJws,
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      });
+      stub.listen(0, "127.0.0.1");
+      await new Promise<void>((resolve) => stub.once("listening", resolve));
+      const stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+
+      try {
+        stubMode = "wrong-pin";
+        protectedHit = false;
+        await assert.rejects(
+          () =>
+            runCli(
+              baseSend(stubUrl, { rootPin: wrongPin, extra: ["--body-file", bodyFilePath] }),
+              env,
+            ),
+          /pin|fingerprint|UNTRUSTED_ROOT/i,
+        );
+        assert.equal(protectedHit, false);
+
+        stubMode = "tampered-nonce";
+        protectedHit = false;
+        await assert.rejects(
+          () => runCli(baseSend(stubUrl, { extra: ["--body-file", bodyFilePath] }), env),
+          /nonce mismatch/,
+        );
+        assert.equal(protectedHit, false);
+
+        stubMode = "wrong-signer-receipt";
+        await assert.rejects(
+          () => runCli(baseSend(stubUrl, { extra: ["--body-file", bodyFilePath] }), env),
+          /kid|KID_MISMATCH|signature/i,
+        );
+
+        stubMode = "wrong-claim-receipt";
+        await assert.rejects(
+          () => runCli(baseSend(stubUrl, { extra: ["--body-file", bodyFilePath] }), env),
+          /receipt claims do not match/,
         );
       } finally {
         await new Promise<void>((resolve) => stub.close(() => resolve()));

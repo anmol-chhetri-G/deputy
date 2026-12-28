@@ -14,7 +14,6 @@ import {
   base64ToBytes,
   base64UrlToBytes,
   bytesToBase64Url,
-  computeJwkThumbprint,
   createPopRequest,
   createRootCa,
   decryptKeystore,
@@ -45,6 +44,7 @@ import {
   verifyChallenge,
   verifyDocument,
   verifyReceiptChain,
+  verifyUseReceipt,
   verifyAuditChallenge,
   verifyBadgeCrl,
 } from "@deputy/core";
@@ -57,53 +57,37 @@ import {
   writeSecretFileAtomic,
 } from "./io.ts";
 
-function parsePositiveInt(value: string, label: string): number {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isSafeInteger(n) || n < 1) {
-    throw new Error(`${label} must be a positive integer`);
+const SHA256_B64URL_RE = /^[A-Za-z0-9_-]{43}$/;
+const ID_RE = /^[\x21-\x7e]{1,128}$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
   }
-  return n;
+  const proto = Object.getPrototypeOf(value) as object | null;
+  return proto === Object.prototype || proto === null;
 }
 
-function parseNonNegInt(value: string, label: string): number {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isSafeInteger(n) || n < 0) {
-    throw new Error(`${label} must be a non-negative integer`);
-  }
-  return n;
-}
-
-function parseMinCrlNumber(value: string): number {
-  if (!/^\d+$/.test(value)) {
-    throw new Error("min-crl-number must be a non-negative safe integer");
+function parseStrictInt(value: string, label: string, min: 0 | 1): number {
+  const kind = min === 1 ? "positive" : "non-negative";
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new Error(`${label} must be a ${kind} safe integer`);
   }
   const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < 0) {
-    throw new Error("min-crl-number must be a non-negative safe integer");
+  if (!Number.isSafeInteger(n) || n < min) {
+    throw new Error(`${label} must be a ${kind} safe integer`);
   }
   return n;
 }
 
-function parseStrictNonNegInt(value: string, label: string): number {
-  if (!/^\d+$/.test(value)) {
-    throw new Error(`${label} must be a non-negative safe integer`);
+function parseB64UrlHash(value: string, label: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`${label} must be non-empty`);
   }
-  const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < 0) {
-    throw new Error(`${label} must be a non-negative safe integer`);
+  if (!SHA256_B64URL_RE.test(value)) {
+    throw new Error(`${label} must be a 43-char base64url SHA-256 hash`);
   }
-  return n;
-}
-
-function parseStrictPositiveInt(value: string, label: string): number {
-  if (!/^\d+$/.test(value)) {
-    throw new Error(`${label} must be a positive safe integer`);
-  }
-  const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < 1) {
-    throw new Error(`${label} must be a positive safe integer`);
-  }
-  return n;
+  return value;
 }
 
 function parseCrlReason(reason?: string): X509CrlReason {
@@ -136,13 +120,21 @@ async function verifyRequiredCaCrl(opts: {
 }
 
 function decodeBadgeJti(badgeJws: string): string {
-  const seg = badgeJws.split(".")[1];
-  if (!seg) {
+  const parts = badgeJws.split(".");
+  if (parts.length !== 3 || !parts[1]) {
     throw new Error("Invalid compact Badge JWS");
   }
-  const parsed = JSON.parse(utf8Decode(base64UrlToBytes(seg))) as { jti?: unknown };
-  if (typeof parsed.jti !== "string" || parsed.jti.length === 0) {
-    throw new Error("Badge JWS missing jti");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(utf8Decode(base64UrlToBytes(parts[1])));
+  } catch {
+    throw new Error("Invalid compact Badge JWS payload");
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error("Invalid compact Badge JWS payload");
+  }
+  if (typeof parsed.jti !== "string" || !ID_RE.test(parsed.jti)) {
+    throw new Error("Badge JWS missing valid jti");
   }
   return parsed.jti;
 }
@@ -171,7 +163,7 @@ export function buildCli(): Command {
     .option("--days <n>", "Root CA validity in days", "3650")
     .action(async (opts) => {
       const password = readPassword(opts);
-      const validDays = parsePositiveInt(opts.days, "days");
+      const validDays = parseStrictInt(opts.days, "days", 1);
       const keyPair = await generateSigningKeyPair({ extractable: true });
       const root = await createRootCa({
         commonName: opts.cn,
@@ -224,7 +216,7 @@ export function buildCli(): Command {
         password: opts.password,
         passwordEnv: opts.passwordEnv,
       });
-      const validDays = parsePositiveInt(opts.days, "days");
+      const validDays = parseStrictInt(opts.days, "days", 1);
       const caKey = await decryptKeystore(readFileSync(opts.caKey, "utf8"), caPassword);
       const caCertPem = readFileSync(opts.caCert, "utf8");
 
@@ -298,10 +290,10 @@ export function buildCli(): Command {
       const crl = await issueCaCrl({
         caCert: caCertPem,
         caPrivateKey: caKey.privateKey,
-        crlNumber: parsePositiveInt(opts.crlNumber, "crl-number"),
+        crlNumber: parseStrictInt(opts.crlNumber, "crl-number", 1),
         previousCrl: readOptionalText(opts.prevCrl),
         entries: [{ serialNumber: opts.serial, reason: parseCrlReason(opts.reason) }],
-        validDays: parsePositiveInt(opts.days, "days"),
+        validDays: parseStrictInt(opts.days, "days", 1),
       });
       writePublicFileAtomic(opts.out, crl.pem);
       outputJson({ crlNumber: crl.crlNumber, out: opts.out });
@@ -343,10 +335,10 @@ export function buildCli(): Command {
         caPrivateKey: caKey.privateKey,
         oldCert: oldCertPem,
         newPublicKey: newPair.publicKey,
-        crlNumber: parsePositiveInt(opts.crlNumber, "crl-number"),
+        crlNumber: parseStrictInt(opts.crlNumber, "crl-number", 1),
         previousCrl: readOptionalText(opts.prevCrl),
-        validDays: parsePositiveInt(opts.days, "days"),
-        crlValidDays: parsePositiveInt(opts.crlDays, "crl-days"),
+        validDays: parseStrictInt(opts.days, "days", 1),
+        crlValidDays: parseStrictInt(opts.crlDays, "crl-days", 1),
       });
       const ks = await encryptKeystore({
         keyPair: newPair,
@@ -379,6 +371,10 @@ export function buildCli(): Command {
     .option("--password <pw>")
     .option("--password-env <var>")
     .requiredOption("--deputy-cert <file>", "Deputy signing certificate PEM")
+    .requiredOption("--root-cert <file>", "Pinned root CA certificate PEM")
+    .requiredOption("--root-pin <hex>", "Pinned root CA SHA-256 hex fingerprint")
+    .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
+    .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .requiredOption("--aud <station>", "Target Station audience")
     .requiredOption("--action <actions...>", "Exact action names (no wildcards)")
     .requiredOption("--max-uses <n>")
@@ -387,25 +383,80 @@ export function buildCli(): Command {
     .option("--seal-to <file>", "Optional Deputy ECDH enc certificate PEM to seal to")
     .option("--seal-out <file>", "Output .seal file (when --seal-to is set)")
     .action(async (opts) => {
+      const minCrlNumber = parseStrictInt(opts.minCrlNumber, "min-crl-number", 0);
+      const maxUses = parseStrictInt(opts.maxUses, "max-uses", 1);
+      const ttlSeconds = parseStrictInt(opts.ttlSeconds, "ttl-seconds", 1);
+      const hasSealTo = opts.sealTo !== undefined;
+      const hasSealOut = opts.sealOut !== undefined;
+      if (hasSealTo !== hasSealOut) {
+        throw new Error("--seal-to and --seal-out must be provided together");
+      }
+
       const password = readPassword(opts);
       const sheriffKey = await decryptKeystore(readFileSync(opts.key, "utf8"), password);
+      if (sheriffKey.role !== "sheriff" || sheriffKey.purpose !== "sign") {
+        throw new Error("Sheriff keystore must have role='sheriff' and purpose='sign'");
+      }
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
       const deputyCertPem = readFileSync(opts.deputyCert, "utf8");
-      const depCert = parseCertificate(deputyCertPem);
-      const deputySignKid = await computeJwkThumbprint(
-        await importSigningPublicKeySpki(new Uint8Array(depCert.publicKey.rawData)),
-      );
+      const rootCertPem = readFileSync(opts.rootCert, "utf8");
+      const verifiedCaCrl = await verifyRequiredCaCrl({
+        caCrlPath: opts.caCrl,
+        rootCertPem,
+        rootPin: opts.rootPin,
+        minCrlNumber,
+      });
+      const sheriffCert = await verifyCertificate({
+        cert: sheriffCertPem,
+        rootCert: rootCertPem,
+        expectedRootFingerprint: opts.rootPin,
+        verifiedCrl: verifiedCaCrl,
+        minCrlNumber,
+        expectedRole: "sheriff",
+        expectedPurpose: "sign",
+      });
+      if (sheriffCert.kid !== sheriffKey.kid) {
+        throw new Error("Sheriff certificate does not match the provided keystore");
+      }
+      const deputyCert = await verifyCertificate({
+        cert: deputyCertPem,
+        rootCert: rootCertPem,
+        expectedRootFingerprint: opts.rootPin,
+        verifiedCrl: verifiedCaCrl,
+        minCrlNumber,
+        expectedRole: "deputy",
+        expectedPurpose: "sign",
+      });
       const nowSec = Math.floor(Date.now() / 1000);
       const issued = await issueBadge({
         sheriffPrivateKey: sheriffKey.privateKey,
         sheriffKid: sheriffKey.kid,
-        deputySignKid,
+        deputySignKid: deputyCert.kid,
         aud: opts.aud,
         actions: opts.action,
-        maxUses: parsePositiveInt(opts.maxUses, "max-uses"),
-        exp: nowSec + parsePositiveInt(opts.ttlSeconds, "ttl-seconds"),
+        maxUses,
+        exp: nowSec + ttlSeconds,
         x5c: [certPemToDerB64(sheriffCertPem)],
       });
+      let sealedJson: string | undefined;
+      if (hasSealTo && hasSealOut) {
+        const encCert = await verifyCertificate({
+          cert: readFileSync(opts.sealTo, "utf8"),
+          rootCert: rootCertPem,
+          expectedRootFingerprint: opts.rootPin,
+          verifiedCrl: verifiedCaCrl,
+          minCrlNumber,
+          expectedRole: "deputy",
+          expectedPurpose: "enc",
+        });
+        const sealed = await sealBadge({
+          badgeJws: issued.jws,
+          deputyEncPublicKey: encCert.publicKey,
+          sheriffKid: sheriffKey.kid,
+        });
+        sealedJson = JSON.stringify(sealed, null, 2);
+      }
+
       writePublicFileAtomic(opts.out, issued.jws);
       const summary: Record<string, unknown> = {
         jti: issued.claims.jti,
@@ -414,18 +465,8 @@ export function buildCli(): Command {
         exp: issued.claims.exp,
         out: opts.out,
       };
-      if (opts.sealTo) {
-        if (!opts.sealOut) {
-          throw new Error("--seal-out is required when --seal-to is provided");
-        }
-        const encCert = parseCertificate(readFileSync(opts.sealTo, "utf8"));
-        const encPub = await importAgreementPublicKeySpki(new Uint8Array(encCert.publicKey.rawData));
-        const sealed = await sealBadge({
-          badgeJws: issued.jws,
-          deputyEncPublicKey: encPub,
-          sheriffKid: sheriffKey.kid,
-        });
-        writePublicFileAtomic(opts.sealOut, JSON.stringify(sealed, null, 2));
+      if (sealedJson !== undefined) {
+        writePublicFileAtomic(opts.sealOut, sealedJson);
         summary.sealOut = opts.sealOut;
       }
       outputJson(summary);
@@ -468,7 +509,7 @@ export function buildCli(): Command {
     .option("--valid-seconds <n>", "CRL lifetime in seconds", "3600")
     .requiredOption("--out <file>")
     .action(async (opts) => {
-      const minVersion = parseStrictNonNegInt(opts.minVersion, "min-version");
+      const minVersion = parseStrictInt(opts.minVersion, "min-version", 0);
       const password = readPassword(opts);
       const sheriffKey = await decryptKeystore(readFileSync(opts.key, "utf8"), password);
       const sheriffCertPem = readFileSync(opts.cert, "utf8");
@@ -488,13 +529,13 @@ export function buildCli(): Command {
       const issued = await issueBadgeCrl({
         sheriffPrivateKey: sheriffKey.privateKey,
         sheriffKid: sheriffKey.kid,
-        version: parsePositiveInt(opts.crlVersion, "crl-version"),
+        version: parseStrictInt(opts.crlVersion, "crl-version", 1),
         previousBcrl,
         entries: (opts.revoke as string[]).map((jti) => ({
           jti,
           revoked_at: nowSec,
         })),
-        validSeconds: parsePositiveInt(opts.validSeconds, "valid-seconds"),
+        validSeconds: parseStrictInt(opts.validSeconds, "valid-seconds", 1),
         x5c: [certPemToDerB64(sheriffCertPem)],
       });
       writePublicFileAtomic(opts.out, issued.jws);
@@ -523,14 +564,30 @@ export function buildCli(): Command {
     .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
     .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .requiredOption("--aud <station>", "Expected Station audience")
-    .requiredOption("--body <json>", "JSON request body string")
+    .option("--body <json>", "JSON request body string")
+    .option("--body-file <file>", "Path to request body file")
     .action(async (opts) => {
-      const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
+      const minCrlNumber = parseStrictInt(opts.minCrlNumber, "min-crl-number", 0);
+      const hasBody = opts.body !== undefined;
+      const hasBodyFile = opts.bodyFile !== undefined;
+      if (hasBody === hasBodyFile) {
+        throw new Error("Provide exactly one of --body or --body-file");
+      }
+      let bodyBytes: Uint8Array<ArrayBuffer>;
+      if (hasBody) {
+        bodyBytes = utf8Encode(opts.body);
+      } else {
+        const raw = readFileSync(opts.bodyFile);
+        bodyBytes = new Uint8Array(raw.byteLength);
+        bodyBytes.set(raw);
+      }
+
       const password = readPassword(opts);
       const deputyKey = await decryptKeystore(readFileSync(opts.deputyKey, "utf8"), password);
       const deputyCertPem = readFileSync(opts.deputyCert, "utf8");
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
       const badgeJws = readFileSync(opts.badge, "utf8").trim();
+      const badgeJti = decodeBadgeJti(badgeJws);
       const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
         rootCertPem,
@@ -542,8 +599,15 @@ export function buildCli(): Command {
       if (!chRes.ok) {
         throw new Error(`Challenge request failed (${chRes.status}): ${await chRes.text()}`);
       }
-      const ch = (await chRes.json()) as { challengeJws: string; nonce: string };
-      const chHdr = peekJwsHeader(ch.challengeJws);
+      const chRaw: unknown = await chRes.json();
+      if (
+        !isPlainObject(chRaw) ||
+        typeof chRaw.challengeJws !== "string" ||
+        chRaw.challengeJws.length === 0
+      ) {
+        throw new Error("Invalid challenge response from Station");
+      }
+      const chHdr = peekJwsHeader(chRaw.challengeJws);
       if (!chHdr.x5c || chHdr.x5c.length !== 1) {
         throw new Error("Station challenge must carry exactly one leaf cert in x5c");
       }
@@ -557,19 +621,24 @@ export function buildCli(): Command {
         expectedPurpose: "sign",
       });
       const verifiedChallenge = await verifyChallenge({
-        challengeJws: ch.challengeJws,
+        challengeJws: chRaw.challengeJws,
         stationPublicKey: stationCert.publicKey,
         expectedStationKid: stationCert.kid,
         expectedAud: opts.aud,
       });
+      if (typeof chRaw.nonce !== "string" || chRaw.nonce !== verifiedChallenge.nonce) {
+        throw new Error(
+          "Challenge nonce mismatch between outer envelope and signed challenge",
+        );
+      }
       const pop = await createPopRequest({
         deputySignPrivateKey: deputyKey.privateKey,
         deputySignKid: deputyKey.kid,
         verifiedChallenge,
-        badgeJti: decodeBadgeJti(badgeJws),
+        badgeJti,
         method: "POST",
         path: opts.path,
-        body: utf8Encode(opts.body),
+        body: bodyBytes,
         x5c: [certPemToDerB64(deputyCertPem)],
       });
 
@@ -577,7 +646,7 @@ export function buildCli(): Command {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          nonce: ch.nonce,
+          nonce: verifiedChallenge.nonce,
           badgeJws,
           transcriptJws: pop.transcriptJws,
           encryptedBody: {
@@ -589,22 +658,46 @@ export function buildCli(): Command {
       if (!res.ok) {
         throw new Error(`Station rejected request (${res.status}): ${await res.text()}`);
       }
-      const out = (await res.json()) as {
-        encryptedResponse: { iv: string; ciphertext: string };
-        receiptJws: string;
-      };
+      const outRaw: unknown = await res.json();
+      if (
+        !isPlainObject(outRaw) ||
+        typeof outRaw.receiptJws !== "string" ||
+        outRaw.receiptJws.length === 0 ||
+        !isPlainObject(outRaw.encryptedResponse) ||
+        typeof outRaw.encryptedResponse.iv !== "string" ||
+        typeof outRaw.encryptedResponse.ciphertext !== "string"
+      ) {
+        throw new Error("Invalid Station response envelope");
+      }
+      const receipt = await verifyUseReceipt({
+        receiptJws: outRaw.receiptJws,
+        stationPublicKey: stationCert.publicKey,
+        expectedStationKid: stationCert.kid,
+      });
+      if (
+        receipt.claims.badge_jti !== badgeJti ||
+        receipt.claims.deputy_kid !== deputyKey.kid ||
+        receipt.claims.method !== "POST" ||
+        receipt.claims.path !== opts.path ||
+        receipt.claims.body_sha256 !== pop.bodySha256
+      ) {
+        throw new Error("Station receipt claims do not match the submitted request");
+      }
       const plain = await decryptSessionResponse(
         pop.resKey,
         {
-          iv: base64UrlToBytes(out.encryptedResponse.iv),
-          ciphertext: base64UrlToBytes(out.encryptedResponse.ciphertext),
+          iv: base64UrlToBytes(outRaw.encryptedResponse.iv),
+          ciphertext: base64UrlToBytes(outRaw.encryptedResponse.ciphertext),
         },
         pop.transcriptJws,
       );
       outputJson({
         status: res.status,
         response: JSON.parse(utf8Decode(plain)),
-        receiptJws: out.receiptJws,
+        receiptJws: outRaw.receiptJws,
+        receiptVerified: true,
+        receiptSeq: receipt.claims.seq,
+        receiptHash: receipt.hash,
       });
     });
 
@@ -654,7 +747,7 @@ export function buildCli(): Command {
     .option("--badge-jti <jti>")
     .option("--action <action>")
     .action(async (opts) => {
-      const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
+      const minCrlNumber = parseStrictInt(opts.minCrlNumber, "min-crl-number", 0);
       const rootCertPem = readFileSync(opts.rootCert, "utf8");
       const verifiedCaCrl = await verifyRequiredCaCrl({
         caCrlPath: opts.caCrl,
@@ -697,16 +790,35 @@ export function buildCli(): Command {
 
   file.command("seal")
     .requiredOption("--to <file>", "Recipient ECDH enc certificate PEM")
+    .requiredOption("--root-cert <file>", "Pinned root CA certificate PEM")
+    .requiredOption("--root-pin <hex>", "Pinned root CA SHA-256 hex fingerprint")
+    .requiredOption("--ca-crl <file>", "Static ca.crl PEM")
+    .option("--min-crl-number <n>", "Minimum accepted CA CRL number", "0")
     .requiredOption("--in <file>")
     .requiredOption("--out <file>")
     .option("--sender-kid <kid>")
     .action(async (opts) => {
-      const encCert = parseCertificate(readFileSync(opts.to, "utf8"));
-      const encPub = await importAgreementPublicKeySpki(new Uint8Array(encCert.publicKey.rawData));
+      const minCrlNumber = parseStrictInt(opts.minCrlNumber, "min-crl-number", 0);
+      const rootCertPem = readFileSync(opts.rootCert, "utf8");
+      const verifiedCaCrl = await verifyRequiredCaCrl({
+        caCrlPath: opts.caCrl,
+        rootCertPem,
+        rootPin: opts.rootPin,
+        minCrlNumber,
+      });
+      const encCert = await verifyCertificate({
+        cert: readFileSync(opts.to, "utf8"),
+        rootCert: rootCertPem,
+        expectedRootFingerprint: opts.rootPin,
+        verifiedCrl: verifiedCaCrl,
+        minCrlNumber,
+        expectedRole: "deputy",
+        expectedPurpose: "enc",
+      });
       const env = await sealData({
         plaintext: readFileSync(opts.in),
         kind: "file",
-        recipientPublicKey: encPub,
+        recipientPublicKey: encCert.publicKey,
         senderKid: opts.senderKid,
       });
       writePublicFileAtomic(opts.out, JSON.stringify(env, null, 2));
@@ -755,14 +867,17 @@ export function buildCli(): Command {
     .option("--pinned-seq <n>")
     .option("--pinned-hash <hash>")
     .action(async (opts) => {
-      const minCrlNumber = parseMinCrlNumber(opts.minCrlNumber);
-      const afterSeq = parseStrictNonNegInt(opts.afterSeq, "after-seq");
+      const minCrlNumber = parseStrictInt(opts.minCrlNumber, "min-crl-number", 0);
+      const afterSeq = parseStrictInt(opts.afterSeq, "after-seq", 0);
       let startAfter: { seq: number; hash: string } | undefined;
       if (afterSeq > 0) {
-        if (typeof opts.afterHash !== "string" || opts.afterHash.length === 0) {
+        if (opts.afterHash === undefined) {
           throw new Error("--after-hash is required when --after-seq > 0");
         }
-        startAfter = { seq: afterSeq, hash: opts.afterHash };
+        startAfter = {
+          seq: afterSeq,
+          hash: parseB64UrlHash(opts.afterHash, "--after-hash"),
+        };
       } else if (opts.afterHash !== undefined) {
         throw new Error("--after-hash cannot be used when --after-seq is 0");
       }
@@ -774,11 +889,12 @@ export function buildCli(): Command {
       }
       let pinnedHead: { seq: number; hash: string } | undefined;
       if (hasPinnedSeq && hasPinnedHash) {
-        const pinnedSeq = parseStrictPositiveInt(opts.pinnedSeq, "pinned-seq");
-        if (typeof opts.pinnedHash !== "string" || opts.pinnedHash.length === 0) {
-          throw new Error("--pinned-hash must be non-empty");
+        const pinnedSeq = parseStrictInt(opts.pinnedSeq, "pinned-seq", 1);
+        const pinnedHash = parseB64UrlHash(opts.pinnedHash, "--pinned-hash");
+        if (pinnedSeq < afterSeq) {
+          throw new Error("--pinned-seq cannot be less than --after-seq");
         }
-        pinnedHead = { seq: pinnedSeq, hash: opts.pinnedHash };
+        pinnedHead = { seq: pinnedSeq, hash: pinnedHash };
       }
 
       const password = readPassword(opts);
@@ -796,8 +912,15 @@ export function buildCli(): Command {
       if (!chRes.ok) {
         throw new Error(`Audit challenge failed (${chRes.status}): ${await chRes.text()}`);
       }
-      const ch = (await chRes.json()) as { challengeJws: string; nonce: string };
-      const chHdr = peekJwsHeader(ch.challengeJws);
+      const chRaw: unknown = await chRes.json();
+      if (
+        !isPlainObject(chRaw) ||
+        typeof chRaw.challengeJws !== "string" ||
+        chRaw.challengeJws.length === 0
+      ) {
+        throw new Error("Invalid audit challenge response from Station");
+      }
+      const chHdr = peekJwsHeader(chRaw.challengeJws);
       if (!chHdr.x5c || chHdr.x5c.length !== 1) {
         throw new Error("Station audit challenge must carry exactly one leaf cert in x5c");
       }
@@ -811,11 +934,11 @@ export function buildCli(): Command {
         expectedPurpose: "sign",
       });
       const verifiedAuditChallenge = await verifyAuditChallenge({
-        challengeJws: ch.challengeJws,
+        challengeJws: chRaw.challengeJws,
         stationPublicKey: stationCert.publicKey,
         expectedStationKid: stationCert.kid,
       });
-      if (typeof ch.nonce !== "string" || ch.nonce !== verifiedAuditChallenge.nonce) {
+      if (typeof chRaw.nonce !== "string" || chRaw.nonce !== verifiedAuditChallenge.nonce) {
         throw new Error(
           "Audit challenge nonce mismatch between outer envelope and signed challenge",
         );
