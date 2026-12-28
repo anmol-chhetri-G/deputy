@@ -328,6 +328,30 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
     const tamperedCrlDer = new Uint8Array(f.cleanCrl.crl.rawData);
     const lastCrlIdx = tamperedCrlDer.byteLength - 1;
     tamperedCrlDer[lastCrlIdx] = (tamperedCrlDer[lastCrlIdx] ?? 0) ^ 0x01;
+    const proxiedDeltaCrl = new Proxy(f.cleanCrl.crl, {
+      get(target, prop) {
+        if (prop === "extensions") {
+          return [
+            ...target.extensions,
+            { type: "2.5.29.27", critical: true, value: new ArrayBuffer(0) },
+          ];
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const proxiedCritCert = new Proxy(f.sheriff.cert, {
+      get(target, prop) {
+        if (prop === "extensions") {
+          return [
+            ...target.extensions,
+            { type: "1.2.3.4.5.6", critical: true, value: new ArrayBuffer(0) },
+          ];
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
     // Boundary & minCrlNumber: 0 positive controls across verifyCaCrl and both verifyCertificate branches
     await verifyCertificate({
       cert: f.sheriff.pem,
@@ -827,6 +851,113 @@ describe("security fail-cases: PKI + JWS impersonation & revocation", () => {
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL } as FailureExpectation,
       })),
+      {
+        name: "verifyCaCrl critical deltaCRLIndicator (2.5.29.27) rejected (NEW-4)",
+        run: () =>
+          verifyCaCrl({
+            crl: proxiedDeltaCrl,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            minCrlNumber: 1,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "verifyCertificate(verifiedCrl) critical deltaCRLIndicator (2.5.29.27) rejected (NEW-4)",
+        run: () =>
+          verifyCertificate({
+            cert: f.sheriff.cert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            verifiedCrl: { ...verifiedCleanCrl, crl: proxiedDeltaCrl },
+            minCrlNumber: 1,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "issueCaCrl previousCrl critical deltaCRLIndicator (2.5.29.27) rejected (NEW-4)",
+        run: () =>
+          issueCaCrl({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            crlNumber: 2,
+            previousCrl: proxiedDeltaCrl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CRL },
+      },
+      {
+        name: "verifyCertificate unknown critical cert extension rejected (NEW-4)",
+        run: () =>
+          verifyCertificate({
+            cert: proxiedCritCert,
+            rootCert: f.ca.cert,
+            expectedRootFingerprint: f.ca.fingerprint,
+            crl: f.cleanCrl.pem,
+            minCrlNumber: 1,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      {
+        name: "rotateIdentityKey oldCert unknown critical extension rejected (NEW-4)",
+        run: () =>
+          rotateIdentityKey({
+            caCert: f.ca.cert,
+            caPrivateKey: f.caKeys.privateKey,
+            oldCert: proxiedCritCert,
+            newPublicKey: f.attackerKeys.publicKey,
+            crlNumber: 2,
+            previousCrl: f.cleanCrl.crl,
+            now: BASE_NOW,
+          }),
+        expect: { code: DEPUTY_ERROR_CODES.INVALID_CERT },
+      },
+      ...[301, 1e308, null].flatMap((badSkew) => [
+        {
+          name: `verifyCaCrl invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyCaCrl({
+              crl: f.cleanCrl.crl,
+              rootCert: f.ca.cert,
+              expectedRootFingerprint: f.ca.fingerprint,
+              minCrlNumber: 1,
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyCaCrl>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyCertificate(crl) invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyCertificate({
+              cert: f.sheriff.cert,
+              rootCert: f.ca.cert,
+              expectedRootFingerprint: f.ca.fingerprint,
+              crl: f.cleanCrl.pem,
+              minCrlNumber: 1,
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyCertificate>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyCertificate(verifiedCrl) invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyCertificate({
+              cert: f.sheriff.cert,
+              rootCert: f.ca.cert,
+              expectedRootFingerprint: f.ca.fingerprint,
+              verifiedCrl: verifiedCleanCrl,
+              minCrlNumber: 1,
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyCertificate>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+      ]),
       {
         name: "Expired ca.crl past skew tolerance rejected",
         run: () =>
@@ -1766,6 +1897,35 @@ describe("security fail-cases: badges & BCRL", () => {
           }),
         expect: { code: DEPUTY_ERROR_CODES.BCRL_ROLLBACK },
       },
+      ...[301, 1e308, null].flatMap((badSkew) => [
+        {
+          name: `verifyBadgeCrl invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyBadgeCrl({
+              bcrlJws: bcrl1.jws,
+              sheriffPublicKey: f.sheriffKeys.publicKey,
+              minVersion: 1,
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyBadgeCrl>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyBadge invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyBadge({
+              badgeJws: badge.jws,
+              sheriffPublicKey: f.sheriffKeys.publicKey,
+              expectedDeputyKid: f.deputySign.kid,
+              expectedAud: "station-1",
+              requiredAction: "payroll:submit",
+              verifiedBcrl: verifiedBcrl1,
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyBadge>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+      ]),
       {
         name: "expired BCRL past skew window rejected",
         run: () =>
@@ -2043,6 +2203,40 @@ describe("security fail-cases: 2-round PoP sessions & audit challenges", () => {
           }),
         expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT },
       },
+      ...[301, 1e308, null].flatMap((badSkew) => [
+        {
+          name: `verifyChallenge invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyChallenge({
+              challengeJws: ch.jws,
+              stationPublicKey: f.stationKeys.publicKey,
+              expectedAud: "station-1",
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyChallenge>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyAuditChallenge invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyAuditChallenge({
+              challengeJws: auditCh.jws,
+              stationPublicKey: f.stationKeys.publicKey,
+              clockSkewSeconds: badSkew,
+              now: BASE_NOW,
+            } as unknown as Parameters<typeof verifyAuditChallenge>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+        {
+          name: `verifyAndDecryptPopRequest invalid clockSkewSeconds=${String(badSkew)} rejected (NEW-7)`,
+          run: () =>
+            verifyAndDecryptPopRequest({
+              ...baseVerify,
+              clockSkewSeconds: badSkew,
+            } as unknown as Parameters<typeof verifyAndDecryptPopRequest>[0]),
+          expect: { code: DEPUTY_ERROR_CODES.INVALID_ARGUMENT } as FailureExpectation,
+        },
+      ]),
       {
         name: "PoP challenge replayed as audit challenge rejected",
         run: () =>

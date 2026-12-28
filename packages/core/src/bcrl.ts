@@ -16,6 +16,7 @@ import {
   DEPUTY_PROTOCOL_VERSION,
   DeputyError,
   JWS_TYPES,
+  MAX_CLOCK_SKEW_SECONDS,
 } from "./types.ts";
 import type {
   BadgeCrlClaims,
@@ -96,14 +97,19 @@ function nowEpochSeconds(now?: Date): number {
 }
 
 function resolveSkew(skew?: number): number {
-  const val = skew ?? CLOCK_SKEW_SECONDS;
-  if (!Number.isFinite(val) || val < 0) {
+  const val = skew === undefined ? CLOCK_SKEW_SECONDS : skew;
+  if (
+    typeof val !== "number" ||
+    !Number.isFinite(val) ||
+    val < 0 ||
+    val > MAX_CLOCK_SKEW_SECONDS
+  ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-      "clockSkewSeconds must be a non-negative finite number",
+      `clockSkewSeconds must be a finite number between 0 and ${MAX_CLOCK_SKEW_SECONDS}`,
     );
   }
-  return val;
+  return val === 0 ? 0 : val;
 }
 
 function assertMinVersion(minVersion: number): number {

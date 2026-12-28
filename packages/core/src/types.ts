@@ -44,6 +44,7 @@ export type HkdfInfo = (typeof HKDF_INFO)[keyof typeof HKDF_INFO];
 
 // Timing and cryptographic parameters
 export const CLOCK_SKEW_SECONDS = 30;
+export const MAX_CLOCK_SKEW_SECONDS = 300;
 export const CHALLENGE_TTL_MS = 60_000;
 
 export const PBKDF2_ITERATIONS = 600_000;

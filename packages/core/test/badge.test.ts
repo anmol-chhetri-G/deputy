@@ -6,6 +6,7 @@ import {
   DEPUTY_PROTOCOL_VERSION,
   DeputyError,
   JWS_TYPES,
+  MAX_CLOCK_SKEW_SECONDS,
   computeJwkThumbprint,
   generateAgreementKeyPair,
   generateSigningKeyPair,
@@ -1200,5 +1201,130 @@ describe("badges & badge revocation list (BCRL)", () => {
       claimsExpiresAt: 1,
       claimsRevoked: 1,
     });
+  });
+
+  it("caps clockSkewSeconds at MAX_CLOCK_SKEW_SECONDS (NEW-7)", async () => {
+    assert.equal(MAX_CLOCK_SKEW_SECONDS, 300);
+
+    const sheriff = await generateSigningKeyPair();
+    const deputy = await generateSigningKeyPair();
+    const sheriffKid = await computeJwkThumbprint(sheriff.publicKey);
+    const deputyKid = await computeJwkThumbprint(deputy.publicKey);
+
+    const badge = await issueBadge({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      deputySignKid: deputyKid,
+      aud: "st",
+      actions: ["pay"],
+      maxUses: 1,
+      nbf: NOW_SEC,
+      exp: NOW_SEC + 3600,
+      now: NOW,
+    });
+    const bcrl = await issueBadgeCrl({
+      sheriffPrivateKey: sheriff.privateKey,
+      sheriffKid,
+      version: 1,
+      validSeconds: 3600,
+      now: NOW,
+    });
+    const vBcrl = await verifyBadgeCrl({
+      bcrlJws: bcrl.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 1,
+      now: NOW,
+    });
+
+    const nearExpiry = new Date((NOW_SEC + 3600 + 299) * 1000);
+    const pastMaxSkew = new Date((NOW_SEC + 3600 + 301) * 1000);
+    await verifyBadgeCrl({
+      bcrlJws: bcrl.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      minVersion: 1,
+      clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+      now: nearExpiry,
+    });
+    await verifyBadge({
+      badgeJws: badge.jws,
+      sheriffPublicKey: sheriff.publicKey,
+      expectedDeputyKid: deputyKid,
+      expectedAud: "st",
+      requiredAction: "pay",
+      verifiedBcrl: vBcrl,
+      clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+      now: nearExpiry,
+    });
+    await assert.rejects(
+      verifyBadgeCrl({
+        bcrlJws: bcrl.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        minVersion: 1,
+        clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+        now: pastMaxSkew,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BCRL_EXPIRED);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyBadge({
+        badgeJws: badge.jws,
+        sheriffPublicKey: sheriff.publicKey,
+        expectedDeputyKid: deputyKid,
+        expectedAud: "st",
+        requiredAction: "pay",
+        verifiedBcrl: vBcrl,
+        clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+        now: pastMaxSkew,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.BCRL_EXPIRED);
+        return true;
+      },
+    );
+
+    const badSkews: readonly unknown[] = [
+      301,
+      1e308,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.NaN,
+      -1,
+      "30",
+      null,
+    ];
+    for (const badSkew of badSkews) {
+      await assert.rejects(
+        verifyBadgeCrl({
+          bcrlJws: bcrl.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          minVersion: 1,
+          clockSkewSeconds: badSkew,
+          now: NOW,
+        } as unknown as VerifyBadgeCrlParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyBadge({
+          badgeJws: badge.jws,
+          sheriffPublicKey: sheriff.publicKey,
+          expectedDeputyKid: deputyKid,
+          expectedAud: "st",
+          requiredAction: "pay",
+          verifiedBcrl: vBcrl,
+          clockSkewSeconds: badSkew,
+          now: NOW,
+        } as unknown as VerifyBadgeParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
   });
 });

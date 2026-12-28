@@ -6,6 +6,7 @@ import {
   DEPUTY_PROTOCOL_VERSION,
   DeputyError,
   JWS_TYPES,
+  MAX_CLOCK_SKEW_SECONDS,
   computeJwkThumbprint,
   createPopRequest,
   decryptSessionResponse,
@@ -581,5 +582,162 @@ describe("2-round PoP sessions & audit challenges", () => {
         return true;
       },
     );
+  });
+
+  it("caps clockSkewSeconds at MAX_CLOCK_SKEW_SECONDS (NEW-7)", async () => {
+    assert.equal(MAX_CLOCK_SKEW_SECONDS, 300);
+
+    const station = await generateSigningKeyPair();
+    const deputy = await generateSigningKeyPair();
+    const stationKid = await computeJwkThumbprint(station.publicKey);
+    const deputyKid = await computeJwkThumbprint(deputy.publicKey);
+
+    const ch = await issueChallenge({
+      stationPrivateKey: station.privateKey,
+      stationKid,
+      aud: "station-1",
+      ttlSeconds: 60,
+      now: NOW,
+    });
+    const audit = await issueAuditChallenge({
+      stationPrivateKey: station.privateKey,
+      stationKid,
+      ttlSeconds: 60,
+      now: NOW,
+    });
+    const verifiedCh = await verifyChallenge({
+      challengeJws: ch.jws,
+      stationPublicKey: station.publicKey,
+      expectedStationKid: stationKid,
+      expectedAud: "station-1",
+      now: NOW,
+    });
+    const pop = await createPopRequest({
+      deputySignPrivateKey: deputy.privateKey,
+      deputySignKid: deputyKid,
+      verifiedChallenge: verifiedCh,
+      badgeJti: "badge-skew",
+      method: "POST",
+      path: "/payroll/submit",
+      body: utf8Encode('{"ok":true}'),
+      now: NOW,
+    });
+
+    const nearExpiry = new Date(NOW.getTime() + (60 + 299) * 1000);
+    const pastMaxSkew = new Date(NOW.getTime() + (60 + 301) * 1000);
+    await verifyChallenge({
+      challengeJws: ch.jws,
+      stationPublicKey: station.publicKey,
+      expectedAud: "station-1",
+      clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+      now: nearExpiry,
+    });
+    await verifyAuditChallenge({
+      challengeJws: audit.jws,
+      stationPublicKey: station.publicKey,
+      clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+      now: nearExpiry,
+    });
+    await verifyAndDecryptPopRequest({
+      transcriptJws: pop.transcriptJws,
+      encryptedBody: pop.encryptedBody,
+      deputySignPublicKey: deputy.publicKey,
+      expectedDeputyKid: deputyKid,
+      expectedNonce: ch.nonce,
+      expectedStationKid: stationKid,
+      expectedBadgeJti: "badge-skew",
+      expectedMethod: "POST",
+      expectedPath: "/payroll/submit",
+      stationEphemeralPrivateKey: ch.ephemeralPrivateKey,
+      stationEphemeralPublicKey: ch.ephemeralPublicKey,
+      challengeExpiresAtMs: ch.expiresAtMs,
+      clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+      now: NOW,
+    });
+    await assert.rejects(
+      verifyChallenge({
+        challengeJws: ch.jws,
+        stationPublicKey: station.publicKey,
+        expectedAud: "station-1",
+        clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+        now: pastMaxSkew,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED);
+        return true;
+      },
+    );
+    await assert.rejects(
+      verifyAuditChallenge({
+        challengeJws: audit.jws,
+        stationPublicKey: station.publicKey,
+        clockSkewSeconds: MAX_CLOCK_SKEW_SECONDS,
+        now: pastMaxSkew,
+      }),
+      (err) => {
+        assertDeputyError(err, DEPUTY_ERROR_CODES.CHALLENGE_EXPIRED);
+        return true;
+      },
+    );
+
+    const badSkews: readonly unknown[] = [
+      301,
+      1e308,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.NaN,
+      -1,
+      "30",
+      null,
+    ];
+    for (const badSkew of badSkews) {
+      await assert.rejects(
+        verifyChallenge({
+          challengeJws: ch.jws,
+          stationPublicKey: station.publicKey,
+          expectedAud: "station-1",
+          clockSkewSeconds: badSkew,
+          now: NOW,
+        } as unknown as VerifyChallengeParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyAuditChallenge({
+          challengeJws: audit.jws,
+          stationPublicKey: station.publicKey,
+          clockSkewSeconds: badSkew,
+          now: NOW,
+        } as unknown as Parameters<typeof verifyAuditChallenge>[0]),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+      await assert.rejects(
+        verifyAndDecryptPopRequest({
+          transcriptJws: pop.transcriptJws,
+          encryptedBody: pop.encryptedBody,
+          deputySignPublicKey: deputy.publicKey,
+          expectedDeputyKid: deputyKid,
+          expectedNonce: ch.nonce,
+          expectedStationKid: stationKid,
+          expectedBadgeJti: "badge-skew",
+          expectedMethod: "POST",
+          expectedPath: "/payroll/submit",
+          stationEphemeralPrivateKey: ch.ephemeralPrivateKey,
+          stationEphemeralPublicKey: ch.ephemeralPublicKey,
+          challengeExpiresAtMs: ch.expiresAtMs,
+          clockSkewSeconds: badSkew,
+          now: NOW,
+        } as unknown as VerifyPopRequestParams),
+        (err) => {
+          assertDeputyError(err, DEPUTY_ERROR_CODES.INVALID_ARGUMENT);
+          return true;
+        },
+      );
+    }
   });
 });

@@ -48,6 +48,7 @@ import {
   DeputyError,
   KEY_PURPOSES,
   MAX_CERT_INPUT_BYTES,
+  MAX_CLOCK_SKEW_SECONDS,
   MAX_CRL_INPUT_BYTES,
   OID_CRL_NUMBER,
 } from "./types.ts";
@@ -67,6 +68,8 @@ const CRL_PEM_HEADER_RE = /-----BEGIN X509 CRL-----/g;
 const ALLOWED_LEAF_ROLES = new Set<string>(ACTOR_ROLES.filter((r) => r !== "ca"));
 const ALLOWED_PURPOSES = new Set<string>(KEY_PURPOSES);
 const ALLOWED_DN_TYPES = new Set(["CN", "O", "OU"]);
+const CERT_ALLOWED_CRITICAL_OIDS = new Set<string>(["2.5.29.19", "2.5.29.15"]);
+const CRL_ALLOWED_CRITICAL_OIDS = new Set<string>();
 
 export type LeafRole = Exclude<ActorRole, "ca">;
 
@@ -255,14 +258,19 @@ function resolveNow(now?: Date): Date {
 }
 
 function resolveSkewSeconds(skew?: number): number {
-  const val = skew ?? CLOCK_SKEW_SECONDS;
-  if (!Number.isFinite(val) || val < 0) {
+  const val = skew === undefined ? CLOCK_SKEW_SECONDS : skew;
+  if (
+    typeof val !== "number" ||
+    !Number.isFinite(val) ||
+    val < 0 ||
+    val > MAX_CLOCK_SKEW_SECONDS
+  ) {
     throw new DeputyError(
       DEPUTY_ERROR_CODES.INVALID_ARGUMENT,
-      "clockSkewSeconds must be a non-negative finite number",
+      `clockSkewSeconds must be a finite number between 0 and ${MAX_CLOCK_SKEW_SECONDS}`,
     );
   }
-  return val;
+  return val === 0 ? 0 : val;
 }
 
 function assertMinCrlNumber(minCrlNumber: number): number {
@@ -596,6 +604,54 @@ function getRequiredSingleExtension<T extends Extension>(
   return parsed;
 }
 
+function assertNoUnknownCriticalExtensions(
+  target: { readonly extensions: unknown },
+  allowedCriticalOids: ReadonlySet<string>,
+  errorCode:
+    | typeof DEPUTY_ERROR_CODES.INVALID_CERT
+    | typeof DEPUTY_ERROR_CODES.INVALID_CRL,
+  label: string,
+): void {
+  const exts = target.extensions;
+  if (!Array.isArray(exts)) {
+    throw new DeputyError(
+      errorCode,
+      `${label} extensions must be an array`,
+    );
+  }
+  const len = exts.length;
+  for (let i = 0; i < len; i++) {
+    if (!Object.hasOwn(exts, i)) {
+      throw new DeputyError(
+        errorCode,
+        `${label} extensions[${i}] is missing`,
+      );
+    }
+    const ext: unknown = exts[i];
+    if (ext === null || typeof ext !== "object") {
+      throw new DeputyError(
+        errorCode,
+        `${label} extensions[${i}] must be an object`,
+      );
+    }
+    const rec = ext as { readonly critical?: unknown; readonly type?: unknown };
+    const critical = rec.critical;
+    const type = rec.type;
+    if (typeof critical !== "boolean" || typeof type !== "string") {
+      throw new DeputyError(
+        errorCode,
+        `${label} extensions[${i}] has invalid critical/type fields`,
+      );
+    }
+    if (critical && !allowedCriticalOids.has(type)) {
+      throw new DeputyError(
+        errorCode,
+        `${label} contains unsupported critical extension ${type}`,
+      );
+    }
+  }
+}
+
 function assertIssuerKeyIdMatches(
   target: X509Certificate | X509Crl,
   rootCert: X509Certificate,
@@ -731,6 +787,12 @@ function assertVerifiedCrlFreshAndBound(
     DEPUTY_ERROR_CODES.INVALID_CRL,
     "CA CRL",
   );
+  assertNoUnknownCriticalExtensions(
+    crl,
+    CRL_ALLOWED_CRITICAL_OIDS,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "CA CRL",
+  );
   assertValidityWindow(
     new Date(crlThisMs),
     new Date(crlNextMs),
@@ -844,6 +906,12 @@ async function verifyRootCertificate(
     DEPUTY_ERROR_CODES.CERT_NOT_YET_VALID,
     "Root CA certificate",
   );
+  assertNoUnknownCriticalExtensions(
+    rootCert,
+    CERT_ALLOWED_CRITICAL_OIDS,
+    DEPUTY_ERROR_CODES.INVALID_CERT,
+    "Root CA certificate",
+  );
 
   const bc = getRequiredSingleExtension(
     rootCert,
@@ -900,6 +968,12 @@ function assertIssuingCaCert(
   caCert: X509Certificate,
   now: Date,
 ): void {
+  assertNoUnknownCriticalExtensions(
+    caCert,
+    CERT_ALLOWED_CRITICAL_OIDS,
+    DEPUTY_ERROR_CODES.INVALID_CERT,
+    "Issuing CA certificate",
+  );
   const bc = caCert.getExtension(BasicConstraintsExtension);
   const ku = caCert.getExtension(KeyUsagesExtension);
   if (!bc?.critical || !bc.ca || bc.pathLength !== 0) {
@@ -1167,6 +1241,12 @@ async function verifyPreviousCaCrl(
   assertIssuerKeyIdMatches(
     prev,
     caCert,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "Previous CA CRL",
+  );
+  assertNoUnknownCriticalExtensions(
+    prev,
+    CRL_ALLOWED_CRITICAL_OIDS,
     DEPUTY_ERROR_CODES.INVALID_CRL,
     "Previous CA CRL",
   );
@@ -1476,6 +1556,12 @@ export async function verifyCaCrl(
     DEPUTY_ERROR_CODES.INVALID_CRL,
     "CA CRL",
   );
+  assertNoUnknownCriticalExtensions(
+    crl,
+    CRL_ALLOWED_CRITICAL_OIDS,
+    DEPUTY_ERROR_CODES.INVALID_CRL,
+    "CA CRL",
+  );
 
   if (!crl.nextUpdate) {
     throw new DeputyError(
@@ -1591,6 +1677,12 @@ export async function verifyCertificate(
     DEPUTY_ERROR_CODES.INVALID_CERT,
     DEPUTY_ERROR_CODES.CERT_EXPIRED,
     DEPUTY_ERROR_CODES.CERT_NOT_YET_VALID,
+    "Leaf certificate",
+  );
+  assertNoUnknownCriticalExtensions(
+    cert,
+    CERT_ALLOWED_CRITICAL_OIDS,
+    DEPUTY_ERROR_CODES.INVALID_CERT,
     "Leaf certificate",
   );
 
@@ -1850,6 +1942,12 @@ export async function rotateIdentityKey(
       "Old certificate has an invalid validity window",
     );
   }
+  assertNoUnknownCriticalExtensions(
+    oldCert,
+    CERT_ALLOWED_CRITICAL_OIDS,
+    DEPUTY_ERROR_CODES.INVALID_CERT,
+    "Old certificate",
+  );
   const bc = getRequiredSingleExtension(
     oldCert,
     BasicConstraintsExtension,
