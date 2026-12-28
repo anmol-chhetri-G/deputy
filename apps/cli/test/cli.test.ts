@@ -16,7 +16,7 @@ import {
   issueUseReceipt,
   parseCertificate,
 } from "@deputy/core";
-import { StationStore } from "../../../packages/station-sdk/src/index.ts";
+import { StationStore } from "../../../packages/station-sdk/dist/index.js";
 import { createDemoStationApp } from "../../demo-station/src/app.ts";
 
 const execFileAsync = promisify(execFile);

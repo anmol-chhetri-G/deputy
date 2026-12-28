@@ -4,8 +4,9 @@
  * key rotation, hybrid file sealing, detached document signing, and receipt auditing.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import {
   DEPUTY_PROTOCOL_VERSION,
@@ -1010,8 +1011,17 @@ export function buildCli(): Command {
   return program;
 }
 
-const isMain = process.argv[1]?.endsWith("index.ts") || process.argv[1]?.endsWith("deputy");
-if (isMain) {
+function isDirectInvocation(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectInvocation()) {
   void buildCli()
     .parseAsync(process.argv)
     .catch((err: unknown) => {

@@ -1,10 +1,28 @@
 {
   "name": "@deputy/cli",
   "version": "0.1.0",
-  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anmol-chhetri-G/deputy.git",
+    "directory": "apps/cli"
+  },
+  "homepage": "https://github.com/anmol-chhetri-G/deputy#readme",
+  "bugs": {
+    "url": "https://github.com/anmol-chhetri-G/deputy/issues"
+  },
   "type": "module",
   "bin": {
-    "deputy": "./src/index.ts"
+    "deputy": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import fs from 'node:fs'; fs.chmodSync('dist/index.js', 0o755);\""
   },
   "dependencies": {
     "@deputy/core": "workspace:*",

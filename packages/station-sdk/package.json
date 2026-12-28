@@ -1,16 +1,41 @@
 {
   "name": "@deputy/station-sdk",
   "version": "0.1.0",
-  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anmol-chhetri-G/deputy.git",
+    "directory": "packages/station-sdk"
+  },
+  "homepage": "https://github.com/anmol-chhetri-G/deputy#readme",
+  "bugs": {
+    "url": "https://github.com/anmol-chhetri-G/deputy/issues"
+  },
   "type": "module",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@deputy/core": "workspace:*",
+    "@deputy/core": "workspace:*"
+  },
+  "peerDependencies": {
     "express": "^5.1.0"
   },
   "devDependencies": {
-    "@types/express": "^5.0.0"
+    "@types/express": "^5.0.0",
+    "express": "^5.1.0"
   }
 }

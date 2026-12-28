@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm test:apps
+      - run: pnpm test:security
+      - run: pnpm test:integration
+      - run: node apps/cli/dist/index.js --version
+
+      - name: Pack release tarballs
+        run: |
+          mkdir -p release-artifacts
+          pnpm --filter @deputy/core pack --pack-destination release-artifacts
+          pnpm --filter @deputy/station-sdk pack --pack-destination release-artifacts
+          pnpm --filter @deputy/cli pack --pack-destination release-artifacts
+          cp LICENSE release-artifacts/LICENSE
+          (cd release-artifacts && sha256sum *.tgz > SHA256SUMS.txt)
+
+      # Creates a GitHub Release with tarballs and SHA-256 checksums.
+      # npm publishing can be added later via trusted publishing / NPM_TOKEN
+      # once the @deputy scope is claimed.
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" release-artifacts/* --generate-notes
